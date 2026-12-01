@@ -121,20 +121,49 @@ function requireDevice(req, res, next) {
   next();
 }
 
+// Tell the robot's face screen how the scan went (it reads robotStatus/scan).
+// Only a short reason code is stored, never the QR text. A failure here must never break the unlock itself.
+async function reportScan(result, reason, table) {
+  try {
+    await db.ref('robotStatus/scan').set({
+      result,                         // 'OK' | 'FAIL'
+      reason: reason || null,         // 'USED' | 'EXPIRED' | 'INVALID' | 'FINISHED'
+      table: table || null,
+      at: ServerValue.TIMESTAMP,
+    });
+  } catch (err) {
+    console.error('reportScan error:', err.message);
+  }
+}
+const reasonCode = (text) => {
+  const t = String(text || '').toLowerCase();
+  if (t.includes('already used')) return 'USED';
+  if (t.includes('expired')) return 'EXPIRED';
+  if (t.includes('finished')) return 'FINISHED';
+  return 'INVALID';
+};
+
 app.post('/api/robot/unlock', unlockLimiter, requireDevice, async (req, res) => {
   const code = String((req.body || {}).code || '').trim();
   const m = CODE_RE.exec(code);
-  if (!m) return res.status(400).json({ error: 'Invalid code' });
+  if (!m) {
+    await reportScan('FAIL', 'INVALID');
+    return res.status(400).json({ error: 'Invalid code' });
+  }
   const [, orderId, token] = m;
 
   try {
     const lockRef = db.ref(`orderLocks/${orderId}`);
     const orderSnap = await db.ref(`orders/${orderId}`).once('value');
     const order = orderSnap.val();
-    if (!order) return res.status(403).json({ error: 'Invalid code' });
+    if (!order) {
+      await reportScan('FAIL', 'INVALID');
+      return res.status(403).json({ error: 'Invalid code' });
+    }
 
     const status = String(order.status || '').toUpperCase();
     if (status.includes('CANCEL') || status.includes('SERVED') || status.includes('COMPLETED')) {
+      await reportScan('FAIL', 'FINISHED', order.tableName);
       return res.status(403).json({ error: 'Order already finished' });
     }
 
@@ -156,6 +185,7 @@ app.post('/api/robot/unlock', unlockLimiter, requireDevice, async (req, res) => 
     const saved = result.snapshot.val();
     if (!result.committed || !saved || saved.usedAt !== now) {
       console.warn(`[${new Date().toISOString()}] unlock REJECTED order ${orderId}: ${reason || 'Invalid code'}`);
+      await reportScan('FAIL', reasonCode(reason), order.tableName);
       return res.status(403).json({ error: reason || 'Invalid code' });
     }
 
@@ -165,6 +195,7 @@ app.post('/api/robot/unlock', unlockLimiter, requireDevice, async (req, res) => 
       unlockOrder: orderId,
       unlockAt: ServerValue.TIMESTAMP,
     });
+    await reportScan('OK', null, order.tableName);
     console.log(`[${new Date().toISOString()}] unlock OK order ${orderId} (${order.tableName})`);
     res.status(200).json({ status: 'Unlocked', table: order.tableName });
   } catch (err) {
