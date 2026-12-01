@@ -2,12 +2,13 @@ import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { db, auth } from '../firebase';
 import { ref, onValue } from 'firebase/database';
 import { signInWithEmailAndPassword, signOut, onAuthStateChanged } from 'firebase/auth';
-import { Lock, Mail, Battery, BatteryLow, MapPin, Volume2, Bot, RefreshCw, QrCode, Check, X, Ban } from 'lucide-react';
+import { Lock, Mail, Bot, RefreshCw, QrCode, X, Wifi, WifiOff, VolumeX } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
 // ---------------------------------------------------------------------------
 // SmartBistro robot face
-// Runs on the phone mounted on the robot: it is the robot's face, screen and speaker.
+// Runs on the phone mounted on the robot. It is OUTPUT ONLY: a face, pictures and
+// text on the screen plus a voice. There are no buttons on the screen.
 // It only READS /robotStatus and works out what the robot is doing from that data:
 //
 //   robotStatus/status         IDLE | DELIVERING | ARRIVED | RETURNING   (NodeMCU / Admin Panel write this)
@@ -17,6 +18,10 @@ import { motion, AnimatePresence } from 'framer-motion';
 //   robotStatus/currentWeight  grams from the load cell
 //   robotStatus/battery        percent
 //   robotStatus/scan           { result: 'OK'|'FAIL', reason, at }  (written by backend/server.js after each QR scan)
+//
+// Hidden extras (nothing is drawn for them):
+//   * touch the screen once after a page reload -> turns the voice on (browser rule)
+//   * press and hold the battery/wifi corner for 3 seconds -> signs out
 // ---------------------------------------------------------------------------
 
 const YELLOW = '#f2b632';
@@ -24,6 +29,7 @@ const BG = '#1a0e08';
 const PANEL = '#2a1810';
 const RED = '#ff6b5e';
 const GREEN = '#4caf50';
+const SOFT = '#e9dcc9';
 
 const LOW_BATTERY = 20;          // % : warning starts
 const LOAD_PRESENT_G = 100;      // grams : a plate is on the tray
@@ -32,6 +38,7 @@ const TAKEN_CONFIRM_MS = 1500;   // weight must stay low this long before we say
 const FAIL_SHOW_MS = 7000;       // how long "try again" stays on screen
 const OPEN_MAX_MS = 60000;       // give up waiting for the plate to be taken
 const TAKEN_SHOW_MS = 8000;      // how long "order taken" stays before the face shows the return trip
+const SIGN_OUT_HOLD_MS = 3000;   // hold the status corner this long to sign out
 
 // Which stage the NodeMCU / Admin Panel status text means
 function baseFromStatus(status) {
@@ -45,154 +52,223 @@ function baseFromStatus(status) {
 // "Table 03" -> "Table 3" so the voice does not say "zero three"
 const spokenTable = (t) => String(t || '').replace(/\d+/, (n) => String(Number(n)));
 
-// What the face shows and says for every stage
+// What the screen shows (visual + text) and what the voice says, for every stage
+//   visual: 'face' | 'scan' | 'container'
 function copyFor(phase, table, reason) {
   const say = spokenTable(table);
   switch (phase) {
     case 'CONNECTING':
-      return { title: 'Starting', text: 'Connecting to the kitchen…', mood: 'sleepy', accent: YELLOW };
+      return { visual: 'face', mood: 'sleepy', text: 'Connecting…', accent: YELLOW };
     case 'IDLE':
-      return { title: 'Ready', text: 'Waiting for orders', mood: 'open', accent: YELLOW };
+      return { visual: 'face', mood: 'open', text: 'Waiting for order', accent: SOFT };
     case 'MOVING':
       return {
-        title: 'On my way', text: `Delivering to ${table}`, mood: 'look', accent: YELLOW,
+        visual: 'face', mood: 'look', text: `Delivering to ${table}`, accent: YELLOW,
         speak: `Delivering an order to ${say}. Please make way.`,
       };
     case 'BLOCKED':
       return {
-        title: 'Path blocked', text: 'Excuse me, the road is blocked. Please move away.', mood: 'angry', accent: RED,
+        visual: 'face', mood: 'angry', text: 'Please move, the road is blocked', accent: RED,
         speak: 'Excuse me. The road is blocked. Please move away.', repeatMs: 10000,
       };
     case 'ARRIVED':
       return {
-        title: "I'm here!", text: 'Please scan the QR code from your receipt email in front of my camera.',
-        mood: 'open', accent: YELLOW, showScan: true,
+        visual: 'scan', text: 'Please scan your QR code', sub: table, accent: YELLOW,
         speak: `Hello! Your order has arrived at ${say}. Please show the QR code from your receipt email to my camera to open the container.`,
         repeatMs: 25000,
       };
     case 'OPEN':
       return {
-        title: 'QR confirmed', text: 'The container is open. Please take your order.', mood: 'happy', accent: GREEN,
+        visual: 'container', text: 'QR confirmed. Container opening…', sub: 'Please take your order', accent: GREEN,
         speak: 'QR code confirmed. The container is open. Please take your order.', repeatMs: 15000,
       };
     case 'SCAN_FAIL': {
       const R = String(reason || '').toUpperCase();
       if (R === 'USED') {
         return {
-          title: 'Try again', text: 'This code has already been used.', mood: 'worried', accent: RED, showScan: true,
+          visual: 'scan', failed: true, text: 'This code was already used', accent: RED,
           speak: 'This code has already been used. Please ask the staff for help.',
         };
       }
       if (R === 'EXPIRED') {
         return {
-          title: 'Try again', text: 'This code has expired. Please ask the staff for help.', mood: 'worried', accent: RED,
+          visual: 'scan', failed: true, text: 'This code has expired', sub: 'Please ask the staff', accent: RED,
           speak: 'This code has expired. Please ask the staff for help.',
         };
       }
       if (R === 'FINISHED') {
         return {
-          title: 'Not needed', text: 'This order has already been delivered.', mood: 'worried', accent: RED,
+          visual: 'scan', failed: true, text: 'This order is already delivered', accent: RED,
           speak: 'This order has already been delivered.',
         };
       }
       return {
-        title: 'Try again', text: 'Sorry, I could not confirm that code. Please try again.', mood: 'worried', accent: RED, showScan: true,
+        visual: 'scan', failed: true, text: 'Could not confirm. Try again…', accent: RED,
         speak: 'Sorry, I could not confirm that code. Please try again.',
       };
     }
     case 'TAKEN':
       return {
-        title: 'Enjoy your meal!', text: 'Order taken. Heading back to the kitchen.', mood: 'happy', accent: GREEN,
+        visual: 'face', mood: 'happy', text: 'Order taken. Going back to the kitchen', sub: 'Enjoy your meal!', accent: GREEN,
         speak: 'Thank you. Enjoy your meal. I am going back to the kitchen.',
       };
     case 'RETURNING':
       return {
-        title: 'Heading back', text: 'Returning to the kitchen', mood: 'look', accent: YELLOW,
+        visual: 'face', mood: 'look', text: 'Returning to the kitchen', accent: YELLOW,
         speak: 'Returning to the kitchen.',
       };
     default:
-      return { title: 'Ready', text: 'Waiting for orders', mood: 'open', accent: YELLOW };
+      return { visual: 'face', mood: 'open', text: 'Waiting for order', accent: SOFT };
   }
 }
 
-// ------------------------------- eyes ---------------------------------------
-function Eye({ side, mood }) {
-  // side: -1 left eye, 1 right eye
-  if (mood === 'happy') {
-    // "^ ^" smiling eyes
-    return (
-      <motion.svg
-        key="happy" initial={{ scale: 0.6, opacity: 0 }} animate={{ scale: 1, opacity: 1 }}
-        width="84" height="112" viewBox="0 0 84 112" style={{ filter: 'drop-shadow(0 0 18px rgba(242,182,50,0.55))' }}
+// ------------------------------ the face -------------------------------------
+const EYE_Y = 92;
+const EYE_X = [118, 282];
+const EYE_RX = 38;
+const EYE_RY = 62;
+
+// the eyelid is a polygon that covers part of the eye (clipped to the eye shape)
+function lidPoints(mood, side, cx) {
+  const l = cx - 60;
+  const r = cx + 60;
+  const top = EYE_Y - 80;
+  const inner = side < 0 ? 'r' : 'l';
+  const edge = (yIn, yOut) => {
+    const yl = inner === 'l' ? yIn : yOut;
+    const yr = inner === 'r' ? yIn : yOut;
+    return `${l},${top} ${r},${top} ${r},${EYE_Y + yr} ${l},${EYE_Y + yl}`;
+  };
+  if (mood === 'angry') return edge(-4, -52);     // low at the nose, high at the outside
+  if (mood === 'worried') return edge(-56, -14);  // high at the nose, lower at the outside
+  if (mood === 'sleepy') return edge(-4, -4);     // half closed
+  return edge(-80, -80);                          // no lid
+}
+
+const MOUTH = {
+  open: 'M160 212 Q200 212 240 212',
+  look: 'M158 210 Q200 230 242 210',
+  happy: 'M148 202 Q200 248 252 202',
+  angry: 'M155 226 Q200 196 245 226',
+  worried: 'M165 224 Q200 204 235 224',
+  sleepy: 'M178 214 Q200 214 222 214',
+};
+
+function Face({ mood }) {
+  const isHappy = mood === 'happy';
+  return (
+    <svg viewBox="0 0 400 250" className="h-full w-auto" style={{ filter: 'drop-shadow(0 0 22px rgba(242,182,50,0.35))' }}>
+      <defs>
+        {EYE_X.map((cx, i) => (
+          <clipPath id={`eyeclip${i}`} key={i}>
+            <ellipse cx={cx} cy={EYE_Y} rx={EYE_RX} ry={EYE_RY} />
+          </clipPath>
+        ))}
+      </defs>
+
+      <motion.g
+        animate={{ x: mood === 'look' ? [0, 16, 0, -16, 0] : 0 }}
+        transition={mood === 'look' ? { repeat: Infinity, duration: 3.4 } : { duration: 0.3 }}
       >
-        <path d="M10 82 Q42 18 74 82" fill="none" stroke={YELLOW} strokeWidth="18" strokeLinecap="round" />
-      </motion.svg>
-    );
-  }
+        {EYE_X.map((cx, i) => {
+          const side = i === 0 ? -1 : 1;
+          if (isHappy) {
+            // "^ ^" smiling eyes
+            return (
+              <path
+                key={i}
+                d={`M${cx - 36} ${EYE_Y + 28} Q${cx} ${EYE_Y - 58} ${cx + 36} ${EYE_Y + 28}`}
+                fill="none" stroke={YELLOW} strokeWidth="20" strokeLinecap="round"
+              />
+            );
+          }
+          return (
+            <motion.g
+              key={i}
+              animate={{ scaleY: mood === 'sleepy' ? 1 : [1, 1, 0.08, 1] }}
+              transition={mood === 'sleepy' ? { duration: 0.3 } : { repeat: Infinity, duration: 3.8, times: [0, 0.9, 0.95, 1] }}
+            >
+              <ellipse cx={cx} cy={EYE_Y} rx={EYE_RX} ry={EYE_RY} fill={YELLOW} />
+              <g clipPath={`url(#eyeclip${i})`}>
+                <polygon fill={BG} points={lidPoints(mood, side, cx)} />
+              </g>
+            </motion.g>
+          );
+        })}
+      </motion.g>
 
-  const sleepy = mood === 'sleepy';
-  const angry = mood === 'angry';
-  const worried = mood === 'worried';
-  // eyelid: slopes down toward the nose for angry, away from it for worried, flat and low for sleepy
-  const lidRotate = angry ? -20 * side : worried ? 20 * side : 0;
-  const lidHeight = sleepy ? '58%' : angry || worried ? '48%' : '0%';
-
-  return (
-    <motion.div
-      initial={{ opacity: 0 }}
-      animate={{
-        opacity: 1,
-        x: mood === 'look' ? [0, 10, 0, -10, 0] : 0,
-        scaleY: sleepy ? 1 : [1, 1, 0.08, 1],
-      }}
-      transition={{
-        opacity: { duration: 0.3 },
-        x: mood === 'look' ? { repeat: Infinity, duration: 3.2 } : { duration: 0.3 },
-        scaleY: sleepy ? { duration: 0.3 } : { repeat: Infinity, duration: 3.8, times: [0, 0.9, 0.95, 1] },
-      }}
-      className="relative w-16 h-28 rounded-full overflow-hidden"
-      style={{ background: YELLOW, boxShadow: '0 0 36px rgba(242,182,50,0.45)' }}
-    >
-      <motion.div
-        className="absolute"
-        style={{ left: '-30%', top: '-8%', width: '160%', background: BG, transformOrigin: 'center top' }}
-        animate={{ rotate: lidRotate, height: lidHeight }}
-        transition={{ duration: 0.35 }}
+      <motion.path
+        fill="none" stroke={YELLOW} strokeWidth="14" strokeLinecap="round"
+        initial={{ d: MOUTH[mood] || MOUTH.open }} animate={{ d: MOUTH[mood] || MOUTH.open }} transition={{ duration: 0.35 }}
       />
-    </motion.div>
+    </svg>
   );
 }
 
-function Eyes({ mood }) {
+// ------------------------- QR scanning picture --------------------------------
+function ScanPicture({ color, failed }) {
   return (
-    <div className="flex gap-12 items-center justify-center h-28">
-      <Eye side={-1} mood={mood} />
-      <Eye side={1} mood={mood} />
+    <div className="relative h-full aspect-square max-h-[52vh] flex items-center justify-center">
+      <QrCode className="w-full h-full" strokeWidth={1.4} style={{ color }} />
+      {failed ? (
+        <motion.div
+          initial={{ scale: 0.4, opacity: 0 }} animate={{ scale: 1, opacity: 1 }}
+          className="absolute inset-0 flex items-center justify-center"
+        >
+          <X className="w-3/5 h-3/5" strokeWidth={2.2} style={{ color: RED, filter: `drop-shadow(0 0 12px ${BG})` }} />
+        </motion.div>
+      ) : (
+        <motion.div
+          className="absolute left-[6%] right-[6%] h-1 rounded"
+          style={{ background: color, boxShadow: `0 0 14px ${color}` }}
+          animate={{ top: ['8%', '90%', '8%'] }}
+          transition={{ repeat: Infinity, duration: 2.2, ease: 'easeInOut' }}
+        />
+      )}
     </div>
   );
 }
 
-// Little camera-guide: a QR box with a scanning line
-function ScanGuide({ color }) {
+// ---------------------- container opening picture -----------------------------
+function ContainerPicture({ color }) {
+  const slats = Array.from({ length: 8 }, (_, i) => 40 + i * 20);
   return (
-    <div className="relative w-24 h-24 shrink-0 border-2 flex items-center justify-center" style={{ borderColor: color }}>
-      <QrCode className="w-14 h-14" style={{ color }} />
-      <motion.div
-        className="absolute left-0 right-0 h-0.5"
-        style={{ background: color, boxShadow: `0 0 8px ${color}` }}
-        animate={{ top: ['6%', '92%', '6%'] }}
-        transition={{ repeat: Infinity, duration: 2.2, ease: 'easeInOut' }}
-      />
-    </div>
+    <svg viewBox="0 0 240 220" className="h-full w-auto max-h-[52vh]">
+      <defs>
+        <clipPath id="doorOpening"><rect x="30" y="36" width="180" height="168" /></clipPath>
+      </defs>
+      {/* inside the container: the plate */}
+      <rect x="30" y="36" width="180" height="168" fill={PANEL} />
+      <circle cx="120" cy="150" r="42" fill={SOFT} />
+      <circle cx="120" cy="150" r="28" fill="none" stroke={color} strokeWidth="4" />
+      {/* roller door that lifts up */}
+      <g clipPath="url(#doorOpening)">
+        <motion.g animate={{ y: [0, -170, -170, 0] }} transition={{ repeat: Infinity, duration: 4.5, times: [0, 0.4, 0.85, 1], ease: 'easeInOut' }}>
+          {slats.map((y) => (
+            <rect key={y} x="32" y={y} width="176" height="14" rx="2" fill={YELLOW} />
+          ))}
+        </motion.g>
+      </g>
+      {/* frame */}
+      <rect x="14" y="10" width="212" height="28" rx="3" fill={color} />
+      <rect x="14" y="10" width="16" height="196" fill={color} />
+      <rect x="210" y="10" width="16" height="196" fill={color} />
+      <rect x="14" y="204" width="212" height="8" rx="3" fill={color} />
+    </svg>
   );
 }
 
-function PhaseIcon({ phase, color }) {
-  const cls = 'w-7 h-7';
-  if (phase === 'OPEN' || phase === 'TAKEN') return <Check className={cls} style={{ color }} />;
-  if (phase === 'SCAN_FAIL') return <X className={cls} style={{ color }} />;
-  if (phase === 'BLOCKED') return <Ban className={cls} style={{ color }} />;
-  return null;
+// ------------------------- small status icons ---------------------------------
+function BatteryIcon({ percent, low }) {
+  const color = low ? RED : SOFT;
+  const p = percent === null ? 0 : Math.max(0, Math.min(100, percent));
+  return (
+    <svg viewBox="0 0 64 30" className={`h-8 w-auto ${low ? 'animate-pulse' : ''}`}>
+      <rect x="2" y="2" width="52" height="26" rx="5" fill="none" stroke={color} strokeWidth="3" />
+      <rect x="55" y="10" width="6" height="10" rx="2" fill={color} />
+      <rect x="6" y="6" width={Math.max(0, (44 * p) / 100)} height="18" rx="2" fill={color} />
+    </svg>
+  );
 }
 
 export default function RobotFace() {
@@ -388,6 +464,33 @@ export default function RobotFace() {
     };
   }, [user, audioOn]);
 
+  // ---- wifi indicator ----
+  const [online, setOnline] = useState(typeof navigator === 'undefined' ? true : navigator.onLine);
+  useEffect(() => {
+    const on = () => setOnline(true);
+    const off = () => setOnline(false);
+    window.addEventListener('online', on);
+    window.addEventListener('offline', off);
+    return () => { window.removeEventListener('online', on); window.removeEventListener('offline', off); };
+  }, []);
+
+  // ---- no buttons: the first touch anywhere on the screen turns the voice on (browsers require a touch) ----
+  useEffect(() => {
+    if (!user || audioOn) return undefined;
+    const enable = () => setAudioOn(true);
+    window.addEventListener('pointerdown', enable, { once: true });
+    return () => window.removeEventListener('pointerdown', enable);
+  }, [user, audioOn]);
+
+  // ---- hidden sign-out: hold the battery/wifi corner for 3 seconds ----
+  const holdRef = useRef(null);
+  const startHold = () => {
+    clearTimeout(holdRef.current);
+    holdRef.current = setTimeout(() => { handleLock(); }, SIGN_OUT_HOLD_MS);
+  };
+  const stopHold = () => clearTimeout(holdRef.current);
+  useEffect(() => () => clearTimeout(holdRef.current), []);
+
   const handleLogin = async (e) => {
     e.preventDefault();
     setLoginError('');
@@ -500,101 +603,76 @@ export default function RobotFace() {
     );
   }
 
-  // ================= LANDSCAPE ROBOT FACE =================
-  const batteryColor = lowBattery ? RED : YELLOW;
-  const showTable = table && ['MOVING', 'BLOCKED', 'ARRIVED', 'OPEN', 'SCAN_FAIL', 'TAKEN'].includes(phase);
+  // ================= ROBOT FACE (output only) =================
+  const wifiOk = online && loaded;
 
   return (
-    <div
-      className="fixed inset-0 w-screen h-screen text-white flex items-center justify-between px-6 py-4 gap-4 overflow-hidden select-none z-50"
-      style={{ background: BG }}
-    >
+    <div className="fixed inset-0 w-screen h-screen flex flex-col overflow-hidden select-none z-50" style={{ background: BG, color: '#fff' }}>
       {fonts}
 
-      {/* One tap is needed after a page reload before the browser allows the voice */}
-      {!audioOn && (
-        <button
-          onClick={() => { setAudioOn(true); }}
-          className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-3"
-          style={{ background: 'rgba(26,14,8,0.94)' }}
-        >
-          <Volume2 className="w-12 h-12" style={{ color: YELLOW }} />
-          <span className="f-slab text-3xl" style={{ color: YELLOW }}>TAP TO START</span>
-          <span className="f-cond uppercase tracking-widest text-xs text-white/60">Turns on the robot voice and keeps the screen awake</span>
-        </button>
-      )}
-
-      {/* LEFT: robot id & battery */}
-      <div className="flex flex-col justify-center gap-3 w-36 shrink-0">
-        <div className="flex items-center gap-2 px-3 py-2" style={{ background: PANEL }}>
-          <span className="w-2.5 h-2.5 rounded-full animate-pulse" style={{ background: GREEN }} />
-          <span className="f-cond uppercase tracking-widest text-sm">AGV-01</span>
-        </div>
-
+      {/* top bar: battery + wifi (hold 3 s to sign out), speaker-off hint on the right */}
+      <div className="flex items-center justify-between px-5 pt-4 shrink-0">
         <div
-          className={`flex items-center gap-2 px-3 py-2 ${lowBattery ? 'animate-pulse' : ''}`}
-          style={{ background: PANEL, color: batteryColor }}
+          className="flex items-center gap-4"
+          onPointerDown={startHold}
+          onPointerUp={stopHold}
+          onPointerLeave={stopHold}
+          onPointerCancel={stopHold}
+          style={{ touchAction: 'none' }}
         >
-          {lowBattery ? <BatteryLow className="w-5 h-5" /> : <Battery className="w-5 h-5" />}
-          <span className="f-cond text-base font-medium">{battery === null ? '—' : `${battery}%`}</span>
-        </div>
-        {lowBattery && (
-          <p className="f-cond uppercase tracking-widest text-[11px] -mt-1 px-1" style={{ color: RED }}>Battery low</p>
-        )}
-
-        <button
-          onClick={handleLock}
-          className="f-cond uppercase tracking-widest text-[11px] text-white/40 hover:text-white/80 underline text-left px-1"
-        >
-          Lock session
-        </button>
-      </div>
-
-      {/* CENTER: eyes & table */}
-      <div className="flex flex-col items-center justify-center gap-5 flex-1 min-w-0">
-        <Eyes mood={mood} />
-
-        <div className="h-11 flex items-center">
-          {showTable ? (
-            <div className="flex items-center gap-2 px-6 py-2 f-slab text-2xl" style={{ background: copy.accent, color: BG }}>
-              <MapPin className="w-5 h-5" />
-              <span>{table}</span>
-            </div>
-          ) : (
-            <span className="f-cond uppercase tracking-[0.3em] text-sm text-white/40">SmartBistro</span>
+          <div className="flex items-center gap-2">
+            <BatteryIcon percent={battery} low={lowBattery} />
+            <span className="f-cond text-lg" style={{ color: lowBattery ? RED : SOFT }}>
+              {battery === null ? '' : `${battery}%`}
+            </span>
+          </div>
+          {wifiOk
+            ? <Wifi className="w-8 h-8" style={{ color: SOFT }} />
+            : <WifiOff className="w-8 h-8 animate-pulse" style={{ color: RED }} />}
+          {lowBattery && (
+            <span className="f-cond uppercase tracking-widest text-sm animate-pulse" style={{ color: RED }}>Battery low</span>
           )}
         </div>
+
+        {!audioOn && <VolumeX className="w-7 h-7 animate-pulse" style={{ color: YELLOW }} />}
       </div>
 
-      {/* RIGHT: message */}
-      <div className="flex flex-col justify-center gap-3 w-72 shrink-0">
+      {/* picture */}
+      <div className="flex-1 min-h-0 flex items-center justify-center py-2">
+        <AnimatePresence mode="wait">
+          <motion.div
+            key={`${copy.visual}|${copy.failed ? 'x' : ''}`}
+            initial={{ opacity: 0, scale: 0.96 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.2 }}
+            className="h-full flex items-center justify-center"
+          >
+            {copy.visual === 'scan' && <ScanPicture color={copy.accent} failed={copy.failed} />}
+            {copy.visual === 'container' && <ContainerPicture color={copy.accent} />}
+            {copy.visual === 'face' && <Face mood={mood} />}
+          </motion.div>
+        </AnimatePresence>
+      </div>
+
+      {/* caption */}
+      <div className="shrink-0 px-6 pb-5 text-center" style={{ minHeight: '22vh' }}>
         <AnimatePresence mode="wait">
           <motion.div
             key={`${phase}|${override?.reason || ''}`}
-            initial={{ opacity: 0, y: 10 }}
+            initial={{ opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.2 }}
-            className="border-l-4 p-4 space-y-2"
-            style={{ borderColor: copy.accent, background: PANEL }}
           >
-            <div className="flex items-center gap-2">
-              <PhaseIcon phase={phase} color={copy.accent} />
-              <p className="f-cond uppercase tracking-widest text-sm" style={{ color: copy.accent }}>{copy.title}</p>
-            </div>
-            <div className="flex items-center gap-3">
-              {copy.showScan && <ScanGuide color={copy.accent} />}
-              <p className="f-cond text-xl leading-snug">{copy.text}</p>
-            </div>
+            <p className="f-cond font-medium leading-tight" style={{ color: copy.accent, fontSize: 'clamp(1.6rem, 7vh, 3.2rem)' }}>
+              {copy.text}
+            </p>
+            {copy.sub && (
+              <p className="f-cond leading-tight mt-1 opacity-80" style={{ fontSize: 'clamp(1.1rem, 4.4vh, 2rem)' }}>{copy.sub}</p>
+            )}
           </motion.div>
         </AnimatePresence>
-
-        <button
-          onClick={() => speak(copy.speak || copy.text)}
-          className="w-full py-3 border border-white/25 hover:border-[#f2b632] f-cond uppercase tracking-widest text-xs flex items-center justify-center gap-2 transition-colors active:scale-95"
-        >
-          <Volume2 className="w-4 h-4" style={{ color: YELLOW }} /> Replay voice
-        </button>
       </div>
     </div>
   );
