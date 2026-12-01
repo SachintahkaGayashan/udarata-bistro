@@ -831,7 +831,8 @@ export default function AdminPanel() {
     assignedTable: 'None',
     location: 'Charging Dock',
     roadblock: false,
-    status: 'IDLE'
+    status: 'IDLE',
+    selectedOrderId: null
   });
 
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -883,7 +884,8 @@ export default function AdminPanel() {
             assignedTable: data.assignedTable || 'None',
             location: data.location || 'Charging Dock',
             roadblock: data.roadblock || false,
-            status: data.status || 'IDLE'
+            status: data.status || 'IDLE',
+            selectedOrderId: data.selectedOrderId || null
           });
         }
       },
@@ -979,7 +981,17 @@ export default function AdminPanel() {
           updates[`tableStatus/${order.tableName}/servedAt`] = now;
         }
       }
+      if (action.status === 'READY') {
+        // the robot's face shows and announces "<table> selected"
+        updates['robotStatus/selectedTable'] = order.tableName;
+        updates['robotStatus/selectedOrderId'] = order.id;
+        updates['robotStatus/selectedAt'] = Date.now();
+      }
       if (isDispatch) {
+        // the table is now being served, so it is no longer just "selected"
+        updates['robotStatus/selectedTable'] = null;
+        updates['robotStatus/selectedOrderId'] = null;
+        updates['robotStatus/selectedAt'] = null;
         updates['robotStatus/assignedTable'] = order.tableName;
         updates['robotStatus/status'] = ROBOT_DISPATCH_STATUS;
         updates['robotStatus/currentOrderId'] = order.id;
@@ -1009,6 +1021,12 @@ export default function AdminPanel() {
       try {
         const order = orders.find(o => o.id === orderId) || {};
         const updates = { [`orders/${orderId}`]: null, [`orderLocks/${orderId}`]: null };
+        // a deleted order must not stay "selected" on the robot's face
+        if (robotStatusData.selectedOrderId === orderId) {
+          updates['robotStatus/selectedTable'] = null;
+          updates['robotStatus/selectedOrderId'] = null;
+          updates['robotStatus/selectedAt'] = null;
+        }
         if (order.trackKey) updates[`orderTracking/${order.trackKey}`] = null;
         // deleting the order that holds a table frees that table
         if (order.tableName && tableStatus[order.tableName]?.orderId === orderId) {

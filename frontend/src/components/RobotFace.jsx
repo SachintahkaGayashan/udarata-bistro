@@ -13,6 +13,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 //
 //   robotStatus/status         IDLE | DELIVERING | ARRIVED | RETURNING   (NodeMCU / Admin Panel write this)
 //   robotStatus/assignedTable  "Table 03"
+//   robotStatus/selectedTable  "Table 03"  set by "Mark ready" in the Admin Panel, cleared on dispatch
 //   robotStatus/currentOrderId set by the Admin Panel when the robot is dispatched
 //   robotStatus/roadblock      true while the ultrasonic sensor sees an obstacle
 //   robotStatus/currentWeight  grams from the load cell
@@ -61,6 +62,11 @@ function copyFor(phase, table, reason) {
       return { visual: 'face', mood: 'sleepy', text: 'Connecting…', accent: YELLOW };
     case 'IDLE':
       return { visual: 'face', mood: 'open', text: 'Waiting for order', accent: SOFT };
+    case 'SELECTED':
+      return {
+        visual: 'face', mood: 'happy', text: `${table} selected`, sub: 'Order is ready', accent: GREEN,
+        speak: `${say} selected.`,
+      };
     case 'MOVING':
       return {
         visual: 'face', mood: 'look', text: `Delivering to ${table}`, accent: YELLOW,
@@ -403,12 +409,15 @@ export default function RobotFace() {
     let base = baseFromStatus(data.status);
     if (override?.type === 'DONE' && base !== 'IDLE') base = 'RETURNING';
     if (data.roadblock === true && (base === 'MOVING' || base === 'RETURNING')) return 'BLOCKED';
+    // the kitchen pressed "Mark ready" for a table and the robot has not been dispatched yet
+    if (base === 'IDLE' && data.selectedTable) return 'SELECTED';
     return base;
-  }, [loaded, override, data.status, data.roadblock]);
+  }, [loaded, override, data.status, data.roadblock, data.selectedTable]);
   phaseRef.current = phase;
 
   const lowBattery = battery !== null && battery <= LOW_BATTERY;
-  const copy = copyFor(phase, table, override?.reason);
+  const shownTable = phase === 'SELECTED' ? data.selectedTable : table;
+  const copy = copyFor(phase, shownTable, override?.reason);
   // a tired face while idle and low on power
   const mood = phase === 'IDLE' && lowBattery ? 'sleepy' : copy.mood;
 
@@ -424,7 +433,7 @@ export default function RobotFace() {
   }, []);
 
   // announce when the stage (or table, or failure reason) changes; repeat only for stages that need it
-  const speakKey = `${phase}|${table}|${override?.reason || ''}|${override?.since || ''}`;
+  const speakKey = `${phase}|${shownTable}|${override?.reason || ''}|${override?.since || ''}`;
   useEffect(() => {
     if (!user || !audioOn || !copy.speak) return undefined;
     speak(copy.speak);
