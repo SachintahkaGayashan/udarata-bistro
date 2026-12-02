@@ -359,13 +359,15 @@ export default function CustomerMenu() {
     const db = getDatabase();
     const keys = keyList.split(',').filter(Boolean);
     const live = {};
+    // which table an order key belongs to (so a served order can still be matched to its table)
+    const tOf = (k) => (myKeys.find(x => x.k === k) || {}).t || '';
     const apply = (k, v) => {
       if (v) setMyData(p => ({ ...p, [k]: v }));
-      else { setMyData(p => ({ ...p, [k]: { ended: true } })); dropKey(k); }
+      else { setMyData(p => ({ ...p, [k]: { ended: true, tableName: (p[k] && p[k].tableName) || tOf(k) } })); dropKey(k); }
     };
     const ended = (k) => {
       // permission denied = the order was served (or the link is old): keep what we showed, mark it served
-      setMyData(p => ({ ...p, [k]: p[k] && !p[k].ended ? { ...p[k], status: 'SERVED' } : { ended: true } }));
+      setMyData(p => ({ ...p, [k]: p[k] && !p[k].ended ? { ...p[k], status: 'SERVED' } : { ended: true, tableName: (p[k] && p[k].tableName) || tOf(k) } }));
       dropKey(k);
     };
     const unsubs = keys.map(k =>
@@ -694,9 +696,11 @@ export default function CustomerMenu() {
   const tableBusy = !!tableName && isTableBusy(tableStatus[tableName]);
   const tableRobotOut = tableBusy && !!tableStatus[tableName]?.servedAt;
 
-  // this customer's own orders, newest first
+  // this customer's own orders, newest first.
+  // On a table page (/table02) only THAT table's orders are shown, never another table's.
   const visibleOrders = Object.keys(myData)
     .map(k => ({ id: k, ...myData[k] }))
+    .filter(o => !lockedTable || o.tableName === lockedTable)
     .sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0));
   // this phone ordered for this table recently, so it is allowed past the 'already booked' screen
   const hasMyOrderHere = !!tableName && myKeys.some(x => x.t === tableName && Date.now() - Number(x.ts || 0) < ACTIVE_MAX_MS);
