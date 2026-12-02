@@ -69,6 +69,8 @@ const CLOUD_NAME = import.meta.env.VITE_CLOUDINARY_CLOUD_NAME;
 const UPLOAD_PRESET = import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET;
 const MAX_IMAGE_MB = 5;
 
+const ROBOT_HOLD_MAX_MS = 12 * 60 * 60 * 1000;
+
 const STAGE_LABELS = ['Pending', 'Preparing', 'Ready', 'On the way', 'Served'];
 
 const NEXT_ACTION = [
@@ -950,6 +952,13 @@ export default function AdminPanel() {
     const action = NEXT_ACTION[stage];
     if (!action) return;
 
+    // only one order can be on the robot at a time
+    const blocked = robotBlockReason(order);
+    if (blocked) {
+      setAlertMessage(`⚠️ ${blocked}`);
+      return;
+    }
+
     // warn before the kitchen starts on an order whose prices do not add up
     if (stage === 0) {
       const issues = checkOrder(order, menuItems);
@@ -1289,6 +1298,31 @@ export default function AdminPanel() {
     .filter(([, st]) => st && st.busy && st.servedAt && Date.now() - Number(st.servedAt) < RETURN_MAX_MS)
     .map(([tableName, st]) => ({ tableName, orderId: st.orderId }));
 
+  // The robot carries ONE order at a time. "Mark ready" (putting a plate on the robot) and "Dispatch"
+  // stay locked while another order is on the robot, on its way, or the robot has not come back yet.
+  // Orders older than 12 hours are ignored so an old forgotten test order cannot lock the robot forever.
+  const robotBlockReason = (order) => {
+    const next = NEXT_ACTION[getStage(order.status)];
+    if (!next) return null;
+    const isReady = next.status === 'READY';
+    const isDispatch = next.status === 'CONFIRMED & DISPATCHED';
+    if (!isReady && !isDispatch) return null;
+
+    const recent = (o) => !o.timestamp || Date.now() - Number(o.timestamp) < ROBOT_HOLD_MAX_MS;
+    const other = orders.find(o => o.id !== order.id && recent(o) &&
+      (getStage(o.status) === 3 || (isReady && getStage(o.status) === 2)));
+    if (other) {
+      return getStage(other.status) === 3
+        ? `The robot is delivering ${other.tableName}'s order. Wait until it is back in the kitchen.`
+        : `${other.tableName}'s order is already on the robot. Dispatch it first.`;
+    }
+    const returning = waitingForRobot.find(w => w.orderId !== order.id);
+    if (returning) {
+      return `The robot is coming back from ${returning.tableName}. Press "Robot returned" when it is in the kitchen.`;
+    }
+    return null;
+  };
+
   const statusFilters = [
     { id: 'active', label: 'Active', count: activeOrders.length },
     { id: 'all', label: 'All', count: orders.length },
@@ -1489,6 +1523,7 @@ export default function AdminPanel() {
                   const action = NEXT_ACTION[stage];
                   const hasNotes = order.items?.some(it => it.note);
                   const isDispatchStep = action?.status === 'CONFIRMED & DISPATCHED';
+                  const blockReason = robotBlockReason(order);
                   const priceIssues = stage < 4 ? checkOrder(order, menuItems) : [];
                   return (
                     <motion.div
@@ -1550,11 +1585,19 @@ export default function AdminPanel() {
                           <span className="f-slab text-xl text-[#d92b2b]">LKR {order.total}</span>
                         </div>
 
+                        {blockReason && (
+                          <p className="text-xs px-3 py-2 bg-[#f2b632]/30 border-l-4 border-[#f2b632] text-[#3a1a0b]">
+                            ⏳ {blockReason}
+                          </p>
+                        )}
+
                         <div className="flex gap-2">
                           {action && (
                             <button
                               onClick={() => handleAdvanceOrder(order)}
-                              className={`flex-1 flex items-center justify-center gap-2 ${isDispatchStep ? btnRed : btnBrown}`}
+                              disabled={!!blockReason}
+                              title={blockReason || undefined}
+                              className={`flex-1 flex items-center justify-center gap-2 ${isDispatchStep ? btnRed : btnBrown} ${blockReason ? 'opacity-40 cursor-not-allowed' : ''}`}
                             >
                               {isDispatchStep ? <Navigation className="w-4 h-4" /> : <ArrowRight className="w-4 h-4" />}
                               {action.label}
