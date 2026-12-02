@@ -71,6 +71,20 @@ const MAX_IMAGE_MB = 5;
 
 const ROBOT_HOLD_MAX_MS = 12 * 60 * 60 * 1000;
 
+// every step of an order is saved with its time in Firebase (orders/<id>/<field>)
+const TIMELINE = [
+  ['Ordered', 'timestamp'],
+  ['Preparing', 'preparingAt'],
+  ['Ready', 'readyAt'],
+  ['Dispatched', 'dispatchedAt'],
+  ['Arrived', 'arrivedAt'],
+  ['Collected', 'collectedAt'],
+  ['Served', 'servedAt'],
+  ['Robot back', 'robotReturnedAt'],
+];
+const shortTime = (ts) => (ts ? new Date(Number(ts)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '');
+const fullTime = (ts) => (ts ? new Date(Number(ts)).toLocaleString('en-GB') : '');
+
 const STAGE_LABELS = ['Pending', 'Preparing', 'Ready', 'On the way', 'Served'];
 
 const NEXT_ACTION = [
@@ -633,7 +647,8 @@ function HistoryTab({ orders, onDelete }) {
   };
 
   const exportCsv = () => {
-    const header = ['Order no.', 'Date', 'Time', 'Table', 'Items', 'Notes', 'Total (LKR)', 'Status'];
+    const header = ['Order no.', 'Date', 'Time', 'Table', 'Items', 'Notes', 'Total (LKR)', 'Status',
+      'Preparing at', 'Ready at', 'Dispatched at', 'Arrived at', 'Collected at', 'Served at', 'Robot returned at'];
     const body = rows.map(o => {
       const d = new Date(orderTime(o));
       const notes = (o.items || []).filter(it => it.note).map(it => `${it.name}: ${it.note}`).join('; ');
@@ -646,6 +661,13 @@ function HistoryTab({ orders, onDelete }) {
         notes,
         orderTotal(o),
         STAGE_LABELS[getStage(o.status)],
+        fullTime(o.preparingAt),
+        fullTime(o.readyAt),
+        fullTime(o.dispatchedAt),
+        fullTime(o.arrivedAt),
+        fullTime(o.collectedAt),
+        fullTime(o.servedAt),
+        fullTime(o.robotReturnedAt),
       ];
     });
     downloadCsv(`orders-history-${dayKey(Date.now())}.csv`, [header, ...body]);
@@ -974,6 +996,11 @@ export default function AdminPanel() {
 
     try {
       const updates = { [`orders/${order.id}/status`]: action.status };
+      // save the time of this step
+      const stepAt = Date.now();
+      if (action.status === 'PREPARING') updates[`orders/${order.id}/preparingAt`] = stepAt;
+      if (action.status === 'READY') updates[`orders/${order.id}/readyAt`] = stepAt;
+      if (action.status === 'CONFIRMED & DISPATCHED') updates[`orders/${order.id}/dispatchedAt`] = stepAt;
       // keep the customer's private tracking record in step with the order
       if (order.trackKey) {
         updates[`orderTracking/${order.trackKey}/status`] = action.status;
@@ -1004,6 +1031,8 @@ export default function AdminPanel() {
         updates['robotStatus/assignedTable'] = order.tableName;
         updates['robotStatus/status'] = ROBOT_DISPATCH_STATUS;
         updates['robotStatus/currentOrderId'] = order.id;
+        // the robot needs this to close the customer's tracking link when the plate is collected
+        updates['robotStatus/currentTrackKey'] = order.trackKey || null;
       }
       await dbMultiUpdate(updates);
     } catch (err) {
@@ -1580,6 +1609,11 @@ export default function AdminPanel() {
                       </div>
 
                       <div className="border-t border-dashed border-[#3a1a0b]/30 pt-4 space-y-3">
+                        <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-[#3a1a0b]/60">
+                          {TIMELINE.filter(([, k]) => order[k]).map(([label, k]) => (
+                            <span key={k}>{label} {shortTime(order[k])}</span>
+                          ))}
+                        </div>
                         <div className="flex justify-between items-baseline">
                           <span className="f-cond uppercase tracking-widest text-xs">Total</span>
                           <span className="f-slab text-xl text-[#d92b2b]">LKR {order.total}</span>
