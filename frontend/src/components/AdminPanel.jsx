@@ -1161,6 +1161,10 @@ export default function AdminPanel() {
         'robotStatus/container': 'CLOSED',
         'robotStatus/containerOpenedAt': null,
         'robotStatus/containerClosedAt': null,
+        // the delivery is complete: the weight override goes back to AUTO for the next order
+        'robotStatus/weightOverride': null,
+        'robotStatus/weightOverrideAt': null,
+        'robotStatus/weightOverrideBy': null,
       };
       if (table && table !== 'None') {
         updates[`tableStatus/${table}/busy`] = false;
@@ -1185,6 +1189,10 @@ export default function AdminPanel() {
         updates['robotStatus/currentOrderId'] = null;
         updates['robotStatus/currentTrackKey'] = null;
         updates['robotStatus/assignedTable'] = 'None';
+        // the delivery is complete: the weight override goes back to AUTO for the next order
+        updates['robotStatus/weightOverride'] = null;
+        updates['robotStatus/weightOverrideAt'] = null;
+        updates['robotStatus/weightOverrideBy'] = null;
       }
       await dbMultiUpdate(updates);
     } catch (err) {
