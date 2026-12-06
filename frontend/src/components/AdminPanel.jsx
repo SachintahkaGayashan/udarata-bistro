@@ -887,6 +887,8 @@ export default function AdminPanel() {
   const [confirmDialog, setConfirmDialog] = useState(null);
   // some notices have a shortcut button that jumps to the Robot Status tab (where the override buttons are)
   const [alertGoRobot, setAlertGoRobot] = useState(false);
+  // staff-issued unlock QR (for customers without a receipt email, and for testing the camera): { orderId, table, code }
+  const [qrView, setQrView] = useState(null);
   const showRobotNotice = (msg) => { setAlertGoRobot(true); setAlertMessage(msg); };
   const [reviews, setReviews] = useState([]);
   const [subscribers, setSubscribers] = useState([]);
@@ -1112,6 +1114,25 @@ export default function AdminPanel() {
       confirmLabel: 'Yes, override',
       onConfirm: () => applyWeightMode(mode),
     });
+  };
+
+  // Show unlock QR: makes a NEW one-time secret for the order that is on the robot and shows it as a QR code.
+  // Only the hash is saved (orderLocks/<id>), like for a customer's emailed QR. The old emailed QR of that order stops working.
+  const handleShowQr = async () => {
+    const orderId = robotStatusData.currentOrderId;
+    if (!orderId) { setAlertMessage('There is no order on the robot.'); return; }
+    try {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      const token = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
+      const qrHash = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+      await dbPut(`orderLocks/${orderId}`, { qrHash, timestamp: Date.now() });
+      const o = orders.find(x => x.id === orderId) || {};
+      setQrView({ orderId, table: o.tableName || robotStatusData.assignedTable, code: `SB1.${orderId}.${token}` });
+    } catch (err) {
+      console.error(err);
+      setAlertMessage('Failed to make the QR code.');
+    }
   };
 
   // ---- Manual robot controls (Robot Status tab). Each one only writes to Firebase; the robot reads it from there. ----
@@ -2014,7 +2035,7 @@ export default function AdminPanel() {
                     <span className="block text-xs text-[#3a1a0b]/70">Next: {next}</span>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
                     <button onClick={handleReachTable} disabled={!canReach} className={ctl}>
                       <span className="f-cond uppercase tracking-widest text-sm flex items-center gap-2"><MapPin className="w-4 h-4" /> Reach table</span>
                       {hint(canReach, `robot arrived at ${rs.assignedTable}`, 'only while the robot is moving to the table')}
@@ -2026,6 +2047,10 @@ export default function AdminPanel() {
                     <button onClick={() => handleLockCmd('CLOSE')} disabled={!canLock} className={ctl}>
                       <span className="f-cond uppercase tracking-widest text-sm flex items-center gap-2"><Lock className="w-4 h-4" /> Lock container</span>
                       {hint(canLock, 'close the container now', isOpen ? 'not while the robot is driving' : 'only while the container is open')}
+                    </button>
+                    <button onClick={handleShowQr} disabled={!rs.currentOrderId} className={ctl}>
+                      <span className="f-cond uppercase tracking-widest text-sm flex items-center gap-2"><QrCode className="w-4 h-4" /> Show unlock QR</span>
+                      {hint(!!rs.currentOrderId, 'new one-time QR for this order (no email needed)', 'only while an order is on the robot')}
                     </button>
                     <button onClick={handleForceRobotReturn} disabled={!canReturn} className={ctl}>
                       <span className="f-cond uppercase tracking-widest text-sm flex items-center gap-2"><RotateCcw className="w-4 h-4" /> Robot return</span>
@@ -2412,6 +2437,50 @@ export default function AdminPanel() {
               </form>
             </motion.div>
           </div>
+        )}
+      </AnimatePresence>
+
+      {/* STAFF UNLOCK QR */}
+      <AnimatePresence>
+        {qrView && (
+          <motion.div
+            key="qrview"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-[#2a1208]/70 backdrop-blur-sm flex items-center justify-center p-4 print:hidden"
+            onClick={() => setQrView(null)}
+          >
+            <motion.div
+              initial={{ opacity: 0, y: 16, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 16, scale: 0.96 }}
+              onClick={(e) => e.stopPropagation()}
+              className="bg-[#f6f0e3] border-t-8 border-[#f2b632] max-w-sm w-full shadow-2xl"
+            >
+              <div className="p-6 space-y-4 text-center">
+                <h3 className="f-slab text-2xl text-[#3a1a0b]">Unlock QR · {qrView.table}</h3>
+                <div className="bg-white p-4 inline-block border border-[#3a1a0b]/20">
+                  <img
+                    src={`/api/qr?d=${encodeURIComponent(qrView.code)}`}
+                    alt="Unlock QR code"
+                    className="w-64 h-64 object-contain"
+                    style={{ imageRendering: 'pixelated' }}
+                  />
+                </div>
+                <p className="text-xs text-[#3a1a0b]/70 leading-relaxed">
+                  Show this to the robot's camera. It works <strong>once</strong>, for <strong>6 hours</strong>, and only after the robot has reached the table.
+                  The QR in the customer's email for this order stops working. Turn the screen brightness up and hold it about 15–20 cm from the camera.
+                </p>
+                <button
+                  onClick={() => setQrView(null)}
+                  className="w-full py-3 bg-[#3a1a0b] text-[#f2b632] f-cond uppercase tracking-widest text-xs hover:bg-[#2a1208] transition-colors"
+                >
+                  Close
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
         )}
       </AnimatePresence>
 
