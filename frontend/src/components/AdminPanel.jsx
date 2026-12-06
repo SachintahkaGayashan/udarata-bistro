@@ -1125,6 +1125,8 @@ export default function AdminPanel() {
       const now = Date.now();
       const orderId = robotStatusData.currentOrderId;
       const o = orders.find(x => x.id === orderId);
+      // in the kitchen (loading the food) the order is not on the robot yet: only the container state is saved
+      const atTable = robotStatusData.status === 'ARRIVED';
       const updates = {
         'robotStatus/lockCmd': cmd,
         'robotStatus/lockCmdAt': now,
@@ -1134,11 +1136,11 @@ export default function AdminPanel() {
         updates['robotStatus/container'] = 'OPEN';
         updates['robotStatus/containerOpenedAt'] = now;
         updates['robotStatus/containerClosedAt'] = null;
-        if (orderId && !(o && o.openedAt)) updates[`orders/${orderId}/openedAt`] = now;
+        if (atTable && orderId && !(o && o.openedAt)) updates[`orders/${orderId}/openedAt`] = now;
       } else {
         updates['robotStatus/container'] = 'CLOSED';
         updates['robotStatus/containerClosedAt'] = now;
-        if (orderId) updates[`orders/${orderId}/closedAt`] = now;
+        if (atTable && orderId) updates[`orders/${orderId}/closedAt`] = now;
       }
       await dbMultiUpdate(updates);
     } catch (err) {
@@ -1483,6 +1485,8 @@ export default function AdminPanel() {
       return null;
     }
     if (!isReady && !isDispatch) return null;
+    // the food is loaded with "Unlock container" -> place the food -> "Lock container"; the lid must be closed before the robot leaves
+    if (isDispatch && robotStatusData.container === 'OPEN') return 'The food container is open. Press "Lock container" in the Robot Status tab first.';
 
     const recent = (o) => !o.timestamp || Date.now() - Number(o.timestamp) < ROBOT_HOLD_MAX_MS;
     const other = orders.find(o => o.id !== order.id && recent(o) &&
@@ -1942,12 +1946,16 @@ export default function AdminPanel() {
               const isOpen = rs.container === 'OPEN';
               const closedOnce = !!rs.containerClosedAt;
               const canReach = rs.status === 'DELIVERING' && !!rs.currentOrderId;
-              const canUnlock = rs.status === 'ARRIVED' && !isOpen;
-              const canLock = rs.status === 'ARRIVED' && isOpen;
+              // free to use in the kitchen (robot IDLE: loading the food) and at the table; locked while the robot drives
+              const inKitchenOrTable = rs.status === 'IDLE' || rs.status === 'ARRIVED';
+              const canUnlock = inKitchenOrTable && !isOpen;
+              const canLock = inKitchenOrTable && isOpen;
               const canReturn = rs.status === 'RETURNING';
               // where the delivery is right now, and what happens next (the steps can not be skipped)
               let step = 'Robot is free';
               let next = 'Start preparing, Mark ready and Dispatch an order.';
+              if (rs.status === 'IDLE' && rs.selectedOrderId) { step = '3. Loading the food'; next = 'Unlock container, place the food, Lock container, then Dispatch robot.'; }
+              if (rs.status === 'IDLE' && isOpen) { step = 'Container open in the kitchen'; next = 'Place the food, then press Lock container.'; }
               if (rs.status === 'DELIVERING') { step = '5. Moving to the table'; next = 'Waiting for the robot to reach the table. (Override: Reach table)'; }
               else if (rs.status === 'ARRIVED' && !isOpen && !closedOnce) { step = '6. At the table'; next = 'Customer shows the QR code. (Override: Unlock container)'; }
               else if (rs.status === 'ARRIVED' && isOpen) { step = '6. Container open'; next = 'It closes by itself when the plate is taken. (Override: Lock container)'; }
@@ -1980,11 +1988,11 @@ export default function AdminPanel() {
                     </button>
                     <button onClick={() => handleLockCmd('OPEN')} disabled={!canUnlock} className={ctl}>
                       <span className="f-cond uppercase tracking-widest text-sm flex items-center gap-2"><Unlock className="w-4 h-4" /> Unlock container</span>
-                      {hint(canUnlock, 'stays open until you press Lock', 'only after the robot reached the table')}
+                      {hint(canUnlock, 'stays open until you press Lock', 'not while the robot is driving')}
                     </button>
                     <button onClick={() => handleLockCmd('CLOSE')} disabled={!canLock} className={ctl}>
                       <span className="f-cond uppercase tracking-widest text-sm flex items-center gap-2"><Lock className="w-4 h-4" /> Lock container</span>
-                      {hint(canLock, 'close the container now', 'only while the container is open')}
+                      {hint(canLock, 'close the container now', isOpen ? 'not while the robot is driving' : 'only while the container is open')}
                     </button>
                     <button onClick={handleForceRobotReturn} disabled={!canReturn} className={ctl}>
                       <span className="f-cond uppercase tracking-widest text-sm flex items-center gap-2"><RotateCcw className="w-4 h-4" /> Robot return</span>
