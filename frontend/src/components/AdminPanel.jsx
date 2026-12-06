@@ -883,6 +883,8 @@ export default function AdminPanel() {
   const [newCategoryText, setNewCategoryText] = useState('');
   const [uploading, setUploading] = useState(false);
   const [alertMessage, setAlertMessage] = useState(''); // Custom Alert Modal State
+  // Custom confirm dialog (replaces the browser's plain window.confirm): { kind, title, body, chip, note, confirmLabel, danger, onConfirm }
+  const [confirmDialog, setConfirmDialog] = useState(null);
   const [reviews, setReviews] = useState([]);
   const [subscribers, setSubscribers] = useState([]);
 
@@ -1080,15 +1082,7 @@ export default function AdminPanel() {
 
   // Admin confirms the robot is back in the kitchen, which opens the table for new orders
   // Weight override buttons (Robot Status tab). Everything else reads robotStatus/weightOverride.
-  const handleWeightMode = async (mode) => {
-    if (mode === weightOverride) return;
-    if (mode !== 'AUTO') {
-      const label = mode === 'FOOD' ? 'FOOD PLACED' : 'NO FOOD PLACED';
-      const ok = window.confirm(
-        `Override the load sensor?\n\nThe system will treat the robot as "${label}" even if the sensor says something else (it reads ${robotWeight}g now).\n\nPress "Auto" later to go back to the real sensor.`
-      );
-      if (!ok) return;
-    }
+  const applyWeightMode = async (mode) => {
     try {
       await dbMultiUpdate({
         'robotStatus/weightOverride': mode === 'AUTO' ? null : mode,
@@ -1099,6 +1093,21 @@ export default function AdminPanel() {
       console.error(err);
       setAlertMessage('Failed to change the weight override.');
     }
+  };
+
+  const handleWeightMode = (mode) => {
+    if (mode === weightOverride) return;
+    if (mode === 'AUTO') { applyWeightMode(mode); return; }
+    setConfirmDialog({
+      kind: 'weight',
+      title: 'Override the load sensor?',
+      body: 'The system will ignore the weight sensor and treat the robot as:',
+      chip: mode === 'FOOD' ? 'Food placed' : 'No food placed',
+      chipGood: mode === 'FOOD',
+      note: `The sensor reads ${robotWeight}g right now. Press "Auto" to use the real sensor again (it also goes back to Auto after every completed delivery).`,
+      confirmLabel: 'Yes, override',
+      onConfirm: () => applyWeightMode(mode),
+    });
   };
 
   // ---- Manual robot controls (Robot Status tab). Each one only writes to Firebase; the robot reads it from there. ----
@@ -1201,28 +1210,40 @@ export default function AdminPanel() {
     }
   };
 
-  const handleDeleteOrder = async (orderId) => {
-    if (window.confirm('Are you sure you want to delete this order?')) {
-      try {
-        const order = orders.find(o => o.id === orderId) || {};
-        const updates = { [`orders/${orderId}`]: null, [`orderLocks/${orderId}`]: null };
-        // a deleted order must not stay "selected" on the robot's face
-        if (robotStatusData.selectedOrderId === orderId) {
-          updates['robotStatus/selectedTable'] = null;
-          updates['robotStatus/selectedOrderId'] = null;
-          updates['robotStatus/selectedAt'] = null;
-        }
-        if (order.trackKey) updates[`orderTracking/${order.trackKey}`] = null;
-        // deleting the order that holds a table frees that table
-        if (order.tableName && tableStatus[order.tableName]?.orderId === orderId) {
-          updates[`tableStatus/${order.tableName}/busy`] = false;
-        }
-        await dbMultiUpdate(updates);
-      } catch (err) {
-        console.error(err);
-        setAlertMessage('Failed to delete order.');
+  const deleteOrderNow = async (orderId) => {
+    try {
+      const order = orders.find(o => o.id === orderId) || {};
+      const updates = { [`orders/${orderId}`]: null, [`orderLocks/${orderId}`]: null };
+      // a deleted order must not stay "selected" on the robot's face
+      if (robotStatusData.selectedOrderId === orderId) {
+        updates['robotStatus/selectedTable'] = null;
+        updates['robotStatus/selectedOrderId'] = null;
+        updates['robotStatus/selectedAt'] = null;
       }
+      if (order.trackKey) updates[`orderTracking/${order.trackKey}`] = null;
+      // deleting the order that holds a table frees that table
+      if (order.tableName && tableStatus[order.tableName]?.orderId === orderId) {
+        updates[`tableStatus/${order.tableName}/busy`] = false;
+      }
+      await dbMultiUpdate(updates);
+    } catch (err) {
+      console.error(err);
+      setAlertMessage('Failed to delete order.');
     }
+  };
+
+  const handleDeleteOrder = (orderId) => {
+    const order = orders.find(o => o.id === orderId) || {};
+    setConfirmDialog({
+      kind: 'delete',
+      title: 'Delete this order?',
+      body: 'This removes the order and its tracking link for good.',
+      chip: `${order.tableName || 'Order'}${order.timestamp ? ` · #${orderNo(order)}` : ''}`,
+      note: 'This cannot be undone.',
+      confirmLabel: 'Yes, delete',
+      danger: true,
+      onConfirm: () => deleteOrderNow(orderId),
+    });
   };
 
   const handleSaveFood = async (e) => {
@@ -2387,6 +2408,81 @@ export default function AdminPanel() {
               </form>
             </motion.div>
           </div>
+        )}
+      </AnimatePresence>
+
+      {/* CUSTOM CONFIRM DIALOG */}
+      <AnimatePresence>
+        {confirmDialog && (
+          <motion.div
+            key="confirm"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-[#2a1208]/70 backdrop-blur-sm flex items-center justify-center p-4 print:hidden"
+            onClick={() => setConfirmDialog(null)}
+          >
+            <motion.div
+              initial={{ opacity: 0, y: 16, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 16, scale: 0.96 }}
+              transition={{ type: 'spring', stiffness: 380, damping: 30 }}
+              onClick={(e) => e.stopPropagation()}
+              role="dialog"
+              aria-modal="true"
+              className={`bg-[#f6f0e3] border-t-8 ${confirmDialog.danger ? 'border-[#d92b2b]' : 'border-[#f2b632]'} max-w-md w-full shadow-2xl`}
+            >
+              <div className="p-6 space-y-4">
+                <div className="flex items-start gap-4">
+                  <div className={`w-12 h-12 flex-shrink-0 flex items-center justify-center ${confirmDialog.danger ? 'bg-[#d92b2b] text-white' : 'bg-[#3a1a0b] text-[#f2b632]'}`}>
+                    {confirmDialog.kind === 'delete' ? <Trash2 className="w-6 h-6" /> : <Scale className="w-6 h-6" />}
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="f-slab text-2xl text-[#3a1a0b] leading-tight">{confirmDialog.title}</h3>
+                    <p className="text-sm text-[#3a1a0b]/75 mt-1">{confirmDialog.body}</p>
+                  </div>
+                </div>
+
+                {confirmDialog.chip && (
+                  <div className={`px-4 py-3 border-l-4 f-cond uppercase tracking-widest text-sm ${
+                    confirmDialog.danger
+                      ? 'border-[#d92b2b] bg-[#d92b2b]/10 text-[#d92b2b]'
+                      : confirmDialog.chipGood
+                        ? 'border-[#2e7d32] bg-[#2e7d32]/10 text-[#2e7d32]'
+                        : 'border-[#3a1a0b] bg-[#3a1a0b]/10 text-[#3a1a0b]'
+                  }`}>
+                    {confirmDialog.chip}
+                  </div>
+                )}
+
+                {confirmDialog.note && (
+                  <p className="text-xs text-[#3a1a0b]/60 leading-relaxed border-t border-dashed border-[#3a1a0b]/30 pt-3">
+                    {confirmDialog.note}
+                  </p>
+                )}
+
+                <div className="flex gap-3 pt-1">
+                  <button
+                    autoFocus
+                    onClick={() => setConfirmDialog(null)}
+                    className="flex-1 py-3 border-2 border-[#3a1a0b]/30 text-[#3a1a0b] f-cond uppercase tracking-widest text-xs hover:bg-[#3a1a0b]/10 transition-colors"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    onClick={() => { const run = confirmDialog.onConfirm; setConfirmDialog(null); run(); }}
+                    className={`flex-1 py-3 f-cond uppercase tracking-widest text-xs transition-colors ${
+                      confirmDialog.danger
+                        ? 'bg-[#d92b2b] text-white hover:bg-[#b82020]'
+                        : 'bg-[#3a1a0b] text-[#f2b632] hover:bg-[#2a1208]'
+                    }`}
+                  >
+                    {confirmDialog.confirmLabel || 'Confirm'}
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
         )}
       </AnimatePresence>
 
