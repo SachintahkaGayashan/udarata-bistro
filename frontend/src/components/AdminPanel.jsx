@@ -857,6 +857,7 @@ export default function AdminPanel() {
     roadblock: false,
     status: 'IDLE',
     selectedOrderId: null,
+    currentOrderId: null,
     weightOverride: 'AUTO'
   });
 
@@ -916,6 +917,7 @@ export default function AdminPanel() {
             roadblock: data.roadblock || false,
             status: data.status || 'IDLE',
             selectedOrderId: data.selectedOrderId || null,
+            currentOrderId: data.currentOrderId || null,
             weightOverride: data.weightOverride || 'AUTO'
           });
         }
@@ -1027,6 +1029,10 @@ export default function AdminPanel() {
         if (tableStatus[order.tableName]?.orderId === order.id) {
           updates[`tableStatus/${order.tableName}/servedAt`] = now;
         }
+        // the food has been handed over, so the robot is now driving back (its face stops saying "Delivering")
+        if (robotStatusData.currentOrderId === order.id) {
+          updates['robotStatus/status'] = 'RETURNING';
+        }
       }
       if (action.status === 'READY') {
         // the robot's face shows and announces "<table> selected"
@@ -1080,6 +1086,13 @@ export default function AdminPanel() {
       const st = tableStatus[tableName] || {};
       const updates = { [`tableStatus/${tableName}/busy`]: false };
       if (st.orderId) updates[`orders/${st.orderId}/robotReturnedAt`] = Date.now();
+      // the robot is back and free again: the face goes back to "Waiting for order"
+      if (!robotStatusData.currentOrderId || robotStatusData.currentOrderId === st.orderId) {
+        updates['robotStatus/status'] = 'IDLE';
+        updates['robotStatus/currentOrderId'] = null;
+        updates['robotStatus/currentTrackKey'] = null;
+        updates['robotStatus/assignedTable'] = 'None';
+      }
       await dbMultiUpdate(updates);
     } catch (err) {
       console.error(err);
