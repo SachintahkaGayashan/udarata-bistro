@@ -78,6 +78,8 @@ const TIMELINE = [
   ['Ready', 'readyAt'],
   ['Dispatched', 'dispatchedAt'],
   ['Arrived', 'arrivedAt'],
+  ['Opened', 'openedAt'],
+  ['Closed', 'closedAt'],
   ['Collected', 'collectedAt'],
   ['Served', 'servedAt'],
   ['Robot back', 'robotReturnedAt'],
@@ -648,7 +650,7 @@ function HistoryTab({ orders, onDelete }) {
 
   const exportCsv = () => {
     const header = ['Order no.', 'Date', 'Time', 'Table', 'Items', 'Notes', 'Total (LKR)', 'Status',
-      'Preparing at', 'Ready at', 'Dispatched at', 'Arrived at', 'Collected at', 'Served at', 'Robot returned at'];
+      'Preparing at', 'Ready at', 'Dispatched at', 'Arrived at', 'Container opened at', 'Container closed at', 'Collected at', 'Served at', 'Robot returned at'];
     const body = rows.map(o => {
       const d = new Date(orderTime(o));
       const notes = (o.items || []).filter(it => it.note).map(it => `${it.name}: ${it.note}`).join('; ');
@@ -665,6 +667,8 @@ function HistoryTab({ orders, onDelete }) {
         fullTime(o.readyAt),
         fullTime(o.dispatchedAt),
         fullTime(o.arrivedAt),
+        fullTime(o.openedAt),
+        fullTime(o.closedAt),
         fullTime(o.collectedAt),
         fullTime(o.servedAt),
         fullTime(o.robotReturnedAt),
@@ -846,7 +850,7 @@ export default function AdminPanel() {
   const [liveNotesOnly, setLiveNotesOnly] = useState(false);
   const [liveSearch, setLiveSearch] = useState('');
   const [liveSort, setLiveSort] = useState('newest'); // 'newest' | 'oldest'
-  const WEIGHT_LIMIT = 200;
+  const WEIGHT_LIMIT = 100; // more than this = food on the robot
 
   const [tableStatus, setTableStatus] = useState({});
 
@@ -861,13 +865,15 @@ export default function AdminPanel() {
     weightOverride: 'AUTO',
     lockCmd: null,
     lockCmdAt: null,
-    lockOpen: null
+    container: 'CLOSED',
+    containerOpenedAt: null,
+    containerClosedAt: null
   });
 
   // Weight override (set from the Robot Status tab): the kitchen can tell the system that food IS on the robot
   // or that NO food is on it, whatever the load sensor says. 'AUTO' = use the real sensor.
   const weightOverride = ['FOOD', 'NONE'].includes(robotStatusData.weightOverride) ? robotStatusData.weightOverride : 'AUTO';
-  const weightReady = weightOverride === 'FOOD' ? true : weightOverride === 'NONE' ? false : robotWeight >= WEIGHT_LIMIT;
+  const weightReady = weightOverride === 'FOOD' ? true : weightOverride === 'NONE' ? false : robotWeight > WEIGHT_LIMIT;
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingFood, setEditingFood] = useState(null);
@@ -924,7 +930,9 @@ export default function AdminPanel() {
             weightOverride: data.weightOverride || 'AUTO',
             lockCmd: data.lockCmd || null,
             lockCmdAt: data.lockCmdAt || null,
-            lockOpen: typeof data.lockOpen === 'boolean' ? data.lockOpen : null
+            container: data.container === 'OPEN' ? 'OPEN' : 'CLOSED',
+            containerOpenedAt: data.containerOpenedAt || null,
+            containerClosedAt: data.containerClosedAt || null
           });
         }
       },
@@ -1008,7 +1016,7 @@ export default function AdminPanel() {
       setAlertMessage(
         weightOverride === 'NONE'
           ? '⚠️ Cannot dispatch! The weight override is set to "No food placed". Press "Food placed" or "Auto" in the Robot Status tab first.'
-          : `⚠️ Cannot dispatch! Robot weight sensor reads ${robotWeight}g. Please place the food package onto the robot container first (Required min: ${WEIGHT_LIMIT}g).`
+          : `⚠️ Cannot dispatch! Robot weight sensor reads ${robotWeight}g. Please place the food package onto the robot container first (it must read more than ${WEIGHT_LIMIT}g).`
       );
       return;
     }
@@ -1027,6 +1035,7 @@ export default function AdminPanel() {
       if (action.status === 'SERVED') {
         const now = Date.now();
         updates[`orders/${order.id}/servedAt`] = now;
+        if (!order.collectedAt) updates[`orders/${order.id}/collectedAt`] = now;
         if (order.trackKey) {
           updates[`orderTracking/${order.trackKey}/active`] = false; // the customer's link stops working once served
           updates[`orderTracking/${order.trackKey}/servedAt`] = now;
@@ -1054,6 +1063,11 @@ export default function AdminPanel() {
         updates['robotStatus/assignedTable'] = order.tableName;
         updates['robotStatus/status'] = ROBOT_DISPATCH_STATUS;
         updates['robotStatus/currentOrderId'] = order.id;
+        // a new delivery starts with a closed container and no scan result
+        updates['robotStatus/container'] = 'CLOSED';
+        updates['robotStatus/containerOpenedAt'] = null;
+        updates['robotStatus/containerClosedAt'] = null;
+        updates['robotStatus/scan'] = null;
         // the robot needs this to close the customer's tracking link when the plate is collected
         updates['robotStatus/currentTrackKey'] = order.trackKey || null;
       }
@@ -1088,7 +1102,8 @@ export default function AdminPanel() {
   };
 
   // ---- Manual robot controls (Robot Status tab). Each one only writes to Firebase; the robot reads it from there. ----
-  // Reach table: tell the system the robot has arrived at the table (same as the robot reporting it itself).
+  // The steps can not be skipped: every button below is only active in its own step (see robotStep).
+  // Reach table (step 5 -> 6): the robot has arrived at the table.
   const handleReachTable = async () => {
     const orderId = robotStatusData.currentOrderId;
     if (!orderId) { setAlertMessage('There is no order on the robot.'); return; }
@@ -1103,22 +1118,36 @@ export default function AdminPanel() {
     }
   };
 
-  // Unlock / Lock the food container. lockCmdAt changes on every press so the robot sees a NEW command each time.
+  // Unlock / Lock the food container. lockCmdAt changes on every press so the NodeMCU sees a NEW command each time.
   // "OPEN" keeps the container open until "CLOSE" is sent.
   const handleLockCmd = async (cmd) => {
     try {
-      await dbMultiUpdate({
+      const now = Date.now();
+      const orderId = robotStatusData.currentOrderId;
+      const o = orders.find(x => x.id === orderId);
+      const updates = {
         'robotStatus/lockCmd': cmd,
-        'robotStatus/lockCmdAt': Date.now(),
+        'robotStatus/lockCmdAt': now,
         'robotStatus/lockCmdBy': user.email || null,
-      });
+      };
+      if (cmd === 'OPEN') {
+        updates['robotStatus/container'] = 'OPEN';
+        updates['robotStatus/containerOpenedAt'] = now;
+        updates['robotStatus/containerClosedAt'] = null;
+        if (orderId && !(o && o.openedAt)) updates[`orders/${orderId}/openedAt`] = now;
+      } else {
+        updates['robotStatus/container'] = 'CLOSED';
+        updates['robotStatus/containerClosedAt'] = now;
+        if (orderId) updates[`orders/${orderId}/closedAt`] = now;
+      }
+      await dbMultiUpdate(updates);
     } catch (err) {
       console.error(err);
       setAlertMessage('Failed to send the container command.');
     }
   };
 
-  // Robot return: the robot is back in the kitchen. Robot goes IDLE and its table is opened for new orders.
+  // Robot return (step 8 -> 9): the robot is back in the kitchen. Robot goes IDLE and its table is opened for new orders.
   const handleForceRobotReturn = async () => {
     try {
       const table = robotStatusData.assignedTable;
@@ -1127,6 +1156,9 @@ export default function AdminPanel() {
         'robotStatus/currentOrderId': null,
         'robotStatus/currentTrackKey': null,
         'robotStatus/assignedTable': 'None',
+        'robotStatus/container': 'CLOSED',
+        'robotStatus/containerOpenedAt': null,
+        'robotStatus/containerClosedAt': null,
       };
       if (table && table !== 'None') {
         updates[`tableStatus/${table}/busy`] = false;
@@ -1440,6 +1472,16 @@ export default function AdminPanel() {
     if (!next) return null;
     const isReady = next.status === 'READY';
     const isDispatch = next.status === 'CONFIRMED & DISPATCHED';
+    // "Mark served" only after the container was opened and closed again at the table
+    if (next.status === 'SERVED') {
+      const rs = robotStatusData;
+      if (!rs.currentOrderId) return null;                    // nothing on the robot (old order): allow clean-up
+      if (rs.currentOrderId !== order.id) return `The robot is carrying another order (${rs.assignedTable}).`;
+      if (rs.status === 'DELIVERING') return 'The robot has not reached the table yet.';
+      if (rs.status === 'ARRIVED' && rs.container === 'OPEN') return 'The food container is still open. Lock it first.';
+      if (rs.status === 'ARRIVED' && !rs.containerClosedAt) return 'The customer has not opened the food container yet.';
+      return null;
+    }
     if (!isReady && !isDispatch) return null;
 
     const recent = (o) => !o.timestamp || Date.now() - Number(o.timestamp) < ROBOT_HOLD_MAX_MS;
@@ -1565,7 +1607,7 @@ export default function AdminPanel() {
               <div className="flex items-center gap-3 text-sm">
                 <AlertTriangle className="w-4 h-4 flex-shrink-0" />
                 <span>
-                  The robot can only be dispatched when the load sensor reads <strong>{WEIGHT_LIMIT}g or more</strong>.
+                  The robot can only be dispatched when the load sensor reads <strong>more than {WEIGHT_LIMIT}g</strong>.
                   {weightOverride !== 'AUTO' && (
                     <strong className="text-[#d92b2b]"> Weight override is ON ({weightOverride === 'FOOD' ? 'food placed' : 'no food'}).</strong>
                   )}
@@ -1895,11 +1937,24 @@ export default function AdminPanel() {
 
             {/* ---- Manual robot controls ---- */}
             {(() => {
-              const cmdOpen = robotStatusData.lockCmd === 'OPEN';
-              const lockIsOpen = robotStatusData.lockOpen !== null ? robotStatusData.lockOpen : cmdOpen;
-              const canReach = robotStatusData.status === 'DELIVERING' && !!robotStatusData.currentOrderId;
-              const canReturn = robotStatusData.status !== 'IDLE' || robotStatusData.assignedTable !== 'None' || !!robotStatusData.currentOrderId;
+              const rs = robotStatusData;
+              const onRobot = rs.currentOrderId ? orders.find(o => o.id === rs.currentOrderId) : null;
+              const isOpen = rs.container === 'OPEN';
+              const closedOnce = !!rs.containerClosedAt;
+              const canReach = rs.status === 'DELIVERING' && !!rs.currentOrderId;
+              const canUnlock = rs.status === 'ARRIVED' && !isOpen;
+              const canLock = rs.status === 'ARRIVED' && isOpen;
+              const canReturn = rs.status === 'RETURNING';
+              // where the delivery is right now, and what happens next (the steps can not be skipped)
+              let step = 'Robot is free';
+              let next = 'Start preparing, Mark ready and Dispatch an order.';
+              if (rs.status === 'DELIVERING') { step = '5. Moving to the table'; next = 'Waiting for the robot to reach the table. (Override: Reach table)'; }
+              else if (rs.status === 'ARRIVED' && !isOpen && !closedOnce) { step = '6. At the table'; next = 'Customer shows the QR code. (Override: Unlock container)'; }
+              else if (rs.status === 'ARRIVED' && isOpen) { step = '6. Container open'; next = 'It closes by itself when the plate is taken. (Override: Lock container)'; }
+              else if (rs.status === 'ARRIVED' && closedOnce) { step = '7. Container closed'; next = 'The order is served automatically. (Override: Mark served on the order)'; }
+              else if (rs.status === 'RETURNING') { step = '8. Returning to the kitchen'; next = 'Robot is driving back. (Override: Robot return)'; }
               const ctl = 'px-4 py-3 text-left transition-colors border border-[#3a1a0b]/30 bg-white text-[#3a1a0b] hover:bg-[#f2b632]/30 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-white';
+              const hint = (on, text, off) => <span className="text-xs text-[#3a1a0b]/60">{on ? text : off}</span>;
               return (
                 <div className="bg-white border-t-4 border-[#3a1a0b] p-5 space-y-4">
                   <div className="flex items-center justify-between flex-wrap gap-2">
@@ -1909,31 +1964,31 @@ export default function AdminPanel() {
                     </div>
                     <span className="text-sm">
                       Container is{' '}
-                      <strong className={lockIsOpen ? 'text-[#d92b2b]' : 'text-[#2e7d32]'}>{lockIsOpen ? 'UNLOCKED' : 'LOCKED'}</strong>
-                      {robotStatusData.lockCmdAt ? (
-                        <span className="text-[#3a1a0b]/60"> · last command {robotStatusData.lockCmd === 'OPEN' ? 'unlock' : 'lock'} at {shortTime(robotStatusData.lockCmdAt)}</span>
-                      ) : null}
+                      <strong className={isOpen ? 'text-[#d92b2b]' : 'text-[#2e7d32]'}>{isOpen ? 'UNLOCKED' : 'LOCKED'}</strong>
                     </span>
+                  </div>
+
+                  <div className="bg-[#3a1a0b]/5 border-l-4 border-[#3a1a0b] px-3 py-2 text-sm">
+                    <strong>{step}</strong>{onRobot ? ` · ${onRobot.tableName}` : ''}
+                    <span className="block text-xs text-[#3a1a0b]/70">Next: {next}</span>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                     <button onClick={handleReachTable} disabled={!canReach} className={ctl}>
                       <span className="f-cond uppercase tracking-widest text-sm flex items-center gap-2"><MapPin className="w-4 h-4" /> Reach table</span>
-                      <span className="text-xs text-[#3a1a0b]/60">
-                        {canReach ? `robot arrived at ${robotStatusData.assignedTable}` : 'only while the robot is delivering'}
-                      </span>
+                      {hint(canReach, `robot arrived at ${rs.assignedTable}`, 'only while the robot is moving to the table')}
                     </button>
-                    <button onClick={() => handleLockCmd('OPEN')} disabled={lockIsOpen && cmdOpen} className={ctl}>
+                    <button onClick={() => handleLockCmd('OPEN')} disabled={!canUnlock} className={ctl}>
                       <span className="f-cond uppercase tracking-widest text-sm flex items-center gap-2"><Unlock className="w-4 h-4" /> Unlock container</span>
-                      <span className="text-xs text-[#3a1a0b]/60">stays open until you press Lock</span>
+                      {hint(canUnlock, 'stays open until you press Lock', 'only after the robot reached the table')}
                     </button>
-                    <button onClick={() => handleLockCmd('CLOSE')} disabled={!lockIsOpen && !cmdOpen} className={ctl}>
+                    <button onClick={() => handleLockCmd('CLOSE')} disabled={!canLock} className={ctl}>
                       <span className="f-cond uppercase tracking-widest text-sm flex items-center gap-2"><Lock className="w-4 h-4" /> Lock container</span>
-                      <span className="text-xs text-[#3a1a0b]/60">close the container now</span>
+                      {hint(canLock, 'close the container now', 'only while the container is open')}
                     </button>
                     <button onClick={handleForceRobotReturn} disabled={!canReturn} className={ctl}>
                       <span className="f-cond uppercase tracking-widest text-sm flex items-center gap-2"><RotateCcw className="w-4 h-4" /> Robot return</span>
-                      <span className="text-xs text-[#3a1a0b]/60">robot is back in the kitchen: IDLE, table opened</span>
+                      {hint(canReturn, 'robot is back in the kitchen: IDLE, table opened', 'only while the robot returns to the kitchen')}
                     </button>
                   </div>
                 </div>

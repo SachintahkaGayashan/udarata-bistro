@@ -16,9 +16,10 @@ import { motion, AnimatePresence } from 'framer-motion';
 //   robotStatus/selectedTable  "Table 03"  set by "Mark ready" in the Admin Panel, cleared on dispatch
 //   robotStatus/currentOrderId set by the Admin Panel when the robot is dispatched
 //   robotStatus/roadblock      true while the ultrasonic sensor sees an obstacle
-//   robotStatus/currentWeight  grams from the load cell
+//   robotStatus/container      OPEN | CLOSED   (QR check, NodeMCU or Admin Panel write this)
+//   robotStatus/containerClosedAt  time the container was closed (the face then says "Food container closed")
 //   robotStatus/battery        percent
-//   robotStatus/scan           { result: 'OK'|'FAIL', reason, at }  (written by backend/server.js after each QR scan)
+//   robotStatus/scan           { result: 'OK'|'FAIL', reason, at }  (written by the /api/unlock function after each QR scan)
 //
 // Hidden extras (nothing is drawn for them):
 //   * touch the screen once after a page reload -> turns the voice on (browser rule)
@@ -33,12 +34,7 @@ const GREEN = '#4caf50';
 const SOFT = '#e9dcc9';
 
 const LOW_BATTERY = 20;          // % : warning starts
-const LOAD_PRESENT_G = 100;      // grams : a plate is on the tray
-const LOAD_GONE_G = 40;          // grams : the plate has been taken
-const TAKEN_CONFIRM_MS = 1500;   // weight must stay low this long before we say "order taken"
 const FAIL_SHOW_MS = 7000;       // how long "try again" stays on screen
-const OPEN_MAX_MS = 60000;       // give up waiting for the plate to be taken
-const TAKEN_SHOW_MS = 8000;      // how long "order taken" stays before the face shows the return trip
 const SIGN_OUT_HOLD_MS = 3000;   // hold the status corner this long to sign out
 
 // Which stage the NodeMCU / Admin Panel status text means
@@ -85,8 +81,13 @@ function copyFor(phase, table, reason) {
       };
     case 'OPEN':
       return {
-        visual: 'container', text: 'QR confirmed. Container opening…', sub: 'Please take your order', accent: GREEN,
-        speak: 'QR code confirmed. The container is open. Please take your order.', repeatMs: 15000,
+        visual: 'container', text: 'Food container open', sub: 'Please take your order', accent: GREEN,
+        speak: 'The food container is open. Please take your order.', repeatMs: 15000,
+      };
+    case 'CLOSED':
+      return {
+        visual: 'container', closed: true, text: 'Food container closed', sub: 'Enjoy your meal!', accent: GREEN,
+        speak: 'The food container is closed. Enjoy your meal.',
       };
     case 'SCAN_FAIL': {
       const R = String(reason || '').toUpperCase();
@@ -108,19 +109,20 @@ function copyFor(phase, table, reason) {
           speak: 'This order has already been delivered.',
         };
       }
+      if (R === 'NOT_READY') {
+        return {
+          visual: 'scan', failed: true, text: 'Please wait, I am not at the table yet', accent: RED,
+          speak: 'Please wait. I have not reached the table yet.',
+        };
+      }
       return {
-        visual: 'scan', failed: true, text: 'Could not confirm. Try again…', accent: RED,
+        visual: 'scan', failed: true, text: 'Please try again', accent: RED,
         speak: 'Sorry, I could not confirm that code. Please try again.',
       };
     }
-    case 'TAKEN':
-      return {
-        visual: 'face', mood: 'happy', text: 'Order taken. Going back to the kitchen', sub: 'Enjoy your meal!', accent: GREEN,
-        speak: 'Thank you. Enjoy your meal. I am going back to the kitchen.',
-      };
     case 'RETURNING':
       return {
-        visual: 'face', mood: 'look', text: 'Returning to the kitchen', accent: YELLOW,
+        visual: 'face', mood: 'look', text: 'Returning to kitchen', accent: YELLOW,
         speak: 'Returning to the kitchen.',
       };
     default:
@@ -236,7 +238,7 @@ function ScanPicture({ color, failed }) {
 }
 
 // ---------------------- container opening picture -----------------------------
-function ContainerPicture({ color }) {
+function ContainerPicture({ color, closed }) {
   const slats = Array.from({ length: 8 }, (_, i) => 40 + i * 20);
   return (
     <svg viewBox="0 0 240 220" className="h-full w-auto max-h-[52vh]">
@@ -249,7 +251,11 @@ function ContainerPicture({ color }) {
       <circle cx="120" cy="150" r="28" fill="none" stroke={color} strokeWidth="4" />
       {/* roller door that lifts up */}
       <g clipPath="url(#doorOpening)">
-        <motion.g animate={{ y: [0, -170, -170, 0] }} transition={{ repeat: Infinity, duration: 4.5, times: [0, 0.4, 0.85, 1], ease: 'easeInOut' }}>
+        <motion.g
+          initial={{ y: closed ? -170 : 0 }}
+          animate={closed ? { y: 0 } : { y: [0, -170, -170, 0] }}
+          transition={closed ? { duration: 1.2, ease: 'easeInOut' } : { repeat: Infinity, duration: 4.5, times: [0, 0.4, 0.85, 1], ease: 'easeInOut' }}
+        >
           {slats.map((y) => (
             <rect key={y} x="32" y={y} width="176" height="14" rx="2" fill={YELLOW} />
           ))}
@@ -286,7 +292,7 @@ export default function RobotFace() {
 
   const [data, setData] = useState({});
   const [loaded, setLoaded] = useState(false);       // first answer from the database has arrived
-  const [override, setOverride] = useState(null);    // { type: 'OPEN'|'TAKEN'|'FAIL', since, reason, sawLoad }
+  const [override, setOverride] = useState(null);    // only a failed QR scan: { type: 'FAIL', since, reason }
   const [audioOn, setAudioOn] = useState(false);     // browsers need one tap before they allow speech
 
   const lastScanRef = useRef(undefined);
@@ -333,10 +339,6 @@ export default function RobotFace() {
     return () => { cancelled = true; clearTimeout(t0); clearInterval(iv); unsub(); };
   }, [user]);
 
-  // Admin "weight override": FOOD = pretend a plate is on the tray, NONE = pretend the tray is empty, otherwise the real sensor
-  const weightOverride = data.weightOverride === 'FOOD' || data.weightOverride === 'NONE' ? data.weightOverride : '';
-  const rawWeight = Number(data.currentWeight) || 0;
-  const weight = weightOverride === 'FOOD' ? Math.max(rawWeight, 250) : weightOverride === 'NONE' ? 0 : rawWeight;
   const battery = data.battery === undefined || data.battery === null ? null : Number(data.battery);
   const table = data.assignedTable && data.assignedTable !== 'None' ? data.assignedTable : '';
 
@@ -361,45 +363,18 @@ export default function RobotFace() {
 
     if (scanAt && scanAt !== lastScanRef.current) {
       lastScanRef.current = scanAt;
-      const now = Date.now();
-      if (String(scan.result).toUpperCase() === 'OK') {
-        setOverride({ type: 'OPEN', since: now, sawLoad: weight >= LOAD_PRESENT_G });
-      } else {
-        // a stray scan while the box is open must not hide the "please take your order" message
-        setOverride((prev) => (prev && (prev.type === 'OPEN' || prev.type === 'TAKEN')
-          ? prev
-          : { type: 'FAIL', since: now, reason: scan.reason }));
+      // a successful scan needs nothing here: the server writes container = OPEN and the face follows it.
+      // a failed scan is shown for a few seconds (not while the container is already open)
+      if (String(scan.result).toUpperCase() !== 'OK' && data.container !== 'OPEN') {
+        setOverride({ type: 'FAIL', since: Date.now(), reason: scan.reason });
       }
     }
-  }, [data, loaded, weight]);
-
-  // ---- container open: wait until the plate has really been lifted off the tray ----
-  useEffect(() => {
-    if (!override || override.type !== 'OPEN') return undefined;
-    if (weight >= LOAD_PRESENT_G && !override.sawLoad) {
-      setOverride((o) => (o && o.type === 'OPEN' ? { ...o, sawLoad: true } : o));
-      return undefined;
-    }
-    if (override.sawLoad && weight < LOAD_GONE_G) {
-      const t = setTimeout(
-        () => setOverride((o) => (o && o.type === 'OPEN' ? { type: 'TAKEN', since: Date.now() } : o)),
-        TAKEN_CONFIRM_MS
-      );
-      return () => clearTimeout(t);
-    }
-    return undefined;
-  }, [override, weight]);
+  }, [data, loaded]);
 
   // ---- temporary screens clear themselves ----
   useEffect(() => {
     if (!override) return undefined;
-    const ms = { FAIL: FAIL_SHOW_MS, OPEN: OPEN_MAX_MS, TAKEN: TAKEN_SHOW_MS }[override.type];
-    if (!ms) return undefined; // DONE stays until the next delivery
-    // after "order taken" the order is finished: whatever the status says, the robot is on its way back
-    const t = setTimeout(
-      () => setOverride(override.type === 'TAKEN' ? { type: 'DONE', since: Date.now() } : null),
-      ms
-    );
+    const t = setTimeout(() => setOverride(null), FAIL_SHOW_MS);
     return () => clearTimeout(t);
   }, [override?.type, override?.since]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -407,15 +382,15 @@ export default function RobotFace() {
   const phase = useMemo(() => {
     if (!loaded) return 'CONNECTING';
     if (override?.type === 'FAIL') return 'SCAN_FAIL';
-    if (override?.type === 'OPEN') return 'OPEN';
-    if (override?.type === 'TAKEN') return 'TAKEN';
-    let base = baseFromStatus(data.status);
-    if (override?.type === 'DONE' && base !== 'IDLE') base = 'RETURNING';
+    const base = baseFromStatus(data.status);
+    // at the table: scan -> container open -> container closed (all written to robotStatus by the QR check, the NodeMCU or the Admin Panel)
+    if (base === 'ARRIVED' && data.container === 'OPEN') return 'OPEN';
+    if (base === 'ARRIVED' && data.container === 'CLOSED' && data.containerClosedAt) return 'CLOSED';
     if (data.roadblock === true && (base === 'MOVING' || base === 'RETURNING')) return 'BLOCKED';
     // the kitchen pressed "Mark ready" for a table and the robot has not been dispatched yet
     if (base === 'IDLE' && data.selectedTable) return 'SELECTED';
     return base;
-  }, [loaded, override, data.status, data.roadblock, data.selectedTable]);
+  }, [loaded, override, data.status, data.roadblock, data.selectedTable, data.container, data.containerClosedAt]);
   phaseRef.current = phase;
 
   const lowBattery = battery !== null && battery <= LOW_BATTERY;
@@ -644,9 +619,6 @@ export default function RobotFace() {
           {lowBattery && (
             <span className="f-cond uppercase tracking-widest text-sm animate-pulse" style={{ color: RED }}>Battery low</span>
           )}
-          {weightOverride && (
-            <span className="f-cond uppercase tracking-widest text-xs" style={{ color: YELLOW }}>Manual override</span>
-          )}
         </div>
 
         {!audioOn && <VolumeX className="w-7 h-7 animate-pulse" style={{ color: YELLOW }} />}
@@ -656,7 +628,7 @@ export default function RobotFace() {
       <div className="flex-1 min-h-0 flex items-center justify-center py-2">
         <AnimatePresence mode="wait">
           <motion.div
-            key={`${copy.visual}|${copy.failed ? 'x' : ''}`}
+            key={`${copy.visual}|${copy.failed ? 'x' : ''}|${copy.closed ? 'c' : ''}`}
             initial={{ opacity: 0, scale: 0.96 }}
             animate={{ opacity: 1, scale: 1 }}
             exit={{ opacity: 0 }}
@@ -664,7 +636,7 @@ export default function RobotFace() {
             className="h-full flex items-center justify-center"
           >
             {copy.visual === 'scan' && <ScanPicture color={copy.accent} failed={copy.failed} />}
-            {copy.visual === 'container' && <ContainerPicture color={copy.accent} />}
+            {copy.visual === 'container' && <ContainerPicture color={copy.accent} closed={copy.closed} />}
             {copy.visual === 'face' && <Face mood={mood} />}
           </motion.div>
         </AnimatePresence>

@@ -58,6 +58,7 @@ const reasonCode = (text) => {
   if (t.includes('already used')) return 'USED';
   if (t.includes('expired')) return 'EXPIRED';
   if (t.includes('finished')) return 'FINISHED';
+  if (t.includes('not arrived')) return 'NOT_READY';
   return 'INVALID';
 };
 
@@ -107,6 +108,14 @@ export default async function handler(req, res) {
       return res.status(403).json({ error: 'Order already finished' });
     }
 
+    // the steps cannot be skipped: the QR only works while THIS order is on the robot and the robot has reached the table.
+    // (checked before the code is used up, so the customer can scan again once the robot has arrived)
+    const robot = (await db.ref('robotStatus').once('value')).val() || {};
+    if (String(robot.status || '').toUpperCase() !== 'ARRIVED' || robot.currentOrderId !== orderId) {
+      await reportScan(db, 'FAIL', 'NOT_READY', order.tableName);
+      return res.status(409).json({ error: 'Robot has not arrived yet' });
+    }
+
     const wantHash = sha256Hex(token);
     const now = Date.now();
     let reason = null;
@@ -133,6 +142,13 @@ export default async function handler(req, res) {
       unlockOrder: orderId,
       unlockAt: ServerValue.TIMESTAMP,
     });
+    // step 6: the container is now open. The robot face, the Admin Panel and the order timeline read this.
+    await db.ref('robotStatus').update({
+      container: 'OPEN',
+      containerOpenedAt: ServerValue.TIMESTAMP,
+      containerClosedAt: null,
+    });
+    await db.ref(`orders/${orderId}/openedAt`).set(ServerValue.TIMESTAMP);
     await reportScan(db, 'OK', null, order.tableName);
     return res.status(200).json({ status: 'Unlocked', table: order.tableName });
   } catch (err) {
