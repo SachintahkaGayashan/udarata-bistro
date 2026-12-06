@@ -333,7 +333,10 @@ export default function RobotFace() {
     return () => { cancelled = true; clearTimeout(t0); clearInterval(iv); unsub(); };
   }, [user]);
 
-  const weight = Number(data.currentWeight) || 0;
+  // Admin "weight override": FOOD = pretend a plate is on the tray, NONE = pretend the tray is empty, otherwise the real sensor
+  const weightOverride = data.weightOverride === 'FOOD' || data.weightOverride === 'NONE' ? data.weightOverride : '';
+  const rawWeight = Number(data.currentWeight) || 0;
+  const weight = weightOverride === 'FOOD' ? Math.max(rawWeight, 250) : weightOverride === 'NONE' ? 0 : rawWeight;
   const battery = data.battery === undefined || data.battery === null ? null : Number(data.battery);
   const table = data.assignedTable && data.assignedTable !== 'None' ? data.assignedTable : '';
 
@@ -640,6 +643,9 @@ export default function RobotFace() {
             : <WifiOff className="w-8 h-8 animate-pulse" style={{ color: RED }} />}
           {lowBattery && (
             <span className="f-cond uppercase tracking-widest text-sm animate-pulse" style={{ color: RED }}>Battery low</span>
+          )}
+          {weightOverride && (
+            <span className="f-cond uppercase tracking-widest text-xs" style={{ color: YELLOW }}>Manual override</span>
           )}
         </div>
 

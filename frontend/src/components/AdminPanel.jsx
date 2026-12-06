@@ -387,7 +387,7 @@ function Chip({ active, onClick, children }) {
   );
 }
 
-function DashboardTab({ orders, menuItems, reviews, subscribers, robot, robotWeight, weightLimit, goTab }) {
+function DashboardTab({ orders, menuItems, reviews, subscribers, robot, robotWeight, weightReady, weightOverride, goTab }) {
   const [rangeDays, setRangeDays] = useState(7);
   const [metric, setMetric] = useState('revenue'); // 'revenue' | 'orders'
   const [showTable, setShowTable] = useState(false);
@@ -564,7 +564,7 @@ function DashboardTab({ orders, menuItems, reviews, subscribers, robot, robotWei
           <p className="f-cond uppercase tracking-widest text-xs">Robot</p>
           <p className="f-slab text-2xl mt-2">{robot.battery}%</p>
           <p className="text-xs text-[#3a1a0b]/60 mt-1">
-            battery · load {robotWeight}g ({robotWeight >= weightLimit ? 'ready' : 'empty'}) ·{' '}
+            battery · load {robotWeight}g ({weightReady ? 'ready' : 'empty'}){weightOverride !== 'AUTO' ? ' · OVERRIDE' : ''} ·{' '}
             <span className={robot.roadblock ? 'text-[#d92b2b] font-semibold' : ''}>{robot.roadblock ? 'path blocked' : 'path clear'}</span>
           </p>
         </div>
@@ -856,8 +856,14 @@ export default function AdminPanel() {
     location: 'Charging Dock',
     roadblock: false,
     status: 'IDLE',
-    selectedOrderId: null
+    selectedOrderId: null,
+    weightOverride: 'AUTO'
   });
+
+  // Weight override (set from the Robot Status tab): the kitchen can tell the system that food IS on the robot
+  // or that NO food is on it, whatever the load sensor says. 'AUTO' = use the real sensor.
+  const weightOverride = ['FOOD', 'NONE'].includes(robotStatusData.weightOverride) ? robotStatusData.weightOverride : 'AUTO';
+  const weightReady = weightOverride === 'FOOD' ? true : weightOverride === 'NONE' ? false : robotWeight >= WEIGHT_LIMIT;
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingFood, setEditingFood] = useState(null);
@@ -909,7 +915,8 @@ export default function AdminPanel() {
             location: data.location || 'Charging Dock',
             roadblock: data.roadblock || false,
             status: data.status || 'IDLE',
-            selectedOrderId: data.selectedOrderId || null
+            selectedOrderId: data.selectedOrderId || null,
+            weightOverride: data.weightOverride || 'AUTO'
           });
         }
       },
@@ -989,8 +996,12 @@ export default function AdminPanel() {
 
     const isDispatch = action.status === 'CONFIRMED & DISPATCHED';
 
-    if (isDispatch && robotWeight < WEIGHT_LIMIT) {
-      setAlertMessage(`⚠️ Cannot dispatch! Robot weight sensor reads ${robotWeight}g. Please place the food package onto the robot container first (Required min: ${WEIGHT_LIMIT}g).`);
+    if (isDispatch && !weightReady) {
+      setAlertMessage(
+        weightOverride === 'NONE'
+          ? '⚠️ Cannot dispatch! The weight override is set to "No food placed". Press "Food placed" or "Auto" in the Robot Status tab first.'
+          : `⚠️ Cannot dispatch! Robot weight sensor reads ${robotWeight}g. Please place the food package onto the robot container first (Required min: ${WEIGHT_LIMIT}g).`
+      );
       return;
     }
 
@@ -1042,6 +1053,28 @@ export default function AdminPanel() {
   };
 
   // Admin confirms the robot is back in the kitchen, which opens the table for new orders
+  // Weight override buttons (Robot Status tab). Everything else reads robotStatus/weightOverride.
+  const handleWeightMode = async (mode) => {
+    if (mode === weightOverride) return;
+    if (mode !== 'AUTO') {
+      const label = mode === 'FOOD' ? 'FOOD PLACED' : 'NO FOOD PLACED';
+      const ok = window.confirm(
+        `Override the load sensor?\n\nThe system will treat the robot as "${label}" even if the sensor says something else (it reads ${robotWeight}g now).\n\nPress "Auto" later to go back to the real sensor.`
+      );
+      if (!ok) return;
+    }
+    try {
+      await dbMultiUpdate({
+        'robotStatus/weightOverride': mode === 'AUTO' ? null : mode,
+        'robotStatus/weightOverrideAt': mode === 'AUTO' ? null : Date.now(),
+        'robotStatus/weightOverrideBy': mode === 'AUTO' ? null : (user.email || null),
+      });
+    } catch (err) {
+      console.error(err);
+      setAlertMessage('Failed to change the weight override.');
+    }
+  };
+
   const handleRobotReturned = async (tableName) => {
     try {
       const st = tableStatus[tableName] || {};
@@ -1408,10 +1441,12 @@ export default function AdminPanel() {
 
           <div className="flex items-center gap-3">
             <div className={`hidden sm:flex items-center gap-2 px-3 py-1.5 text-xs f-cond uppercase tracking-wider ${
-              robotWeight >= WEIGHT_LIMIT ? 'bg-[#2e7d32] text-white' : 'bg-[#f2b632] text-[#3a1a0b]'
+              weightReady ? 'bg-[#2e7d32] text-white' : 'bg-[#f2b632] text-[#3a1a0b]'
             }`}>
               <Scale className="w-4 h-4" />
-              Robot load {robotWeight}g · {robotWeight >= WEIGHT_LIMIT ? 'ready' : 'empty'}
+              {weightOverride === 'AUTO'
+                ? `Robot load ${robotWeight}g · ${weightReady ? 'ready' : 'empty'}`
+                : `Override: ${weightOverride === 'FOOD' ? 'food placed' : 'no food'} (sensor ${robotWeight}g)`}
             </div>
             <button
               onClick={handleLogout}
@@ -1457,10 +1492,17 @@ export default function AdminPanel() {
             <div className="bg-[#f2b632]/30 border border-[#f2b632] px-4 py-3 flex items-center justify-between flex-wrap gap-3">
               <div className="flex items-center gap-3 text-sm">
                 <AlertTriangle className="w-4 h-4 flex-shrink-0" />
-                <span>The robot can only be dispatched when the load sensor reads <strong>{WEIGHT_LIMIT}g or more</strong>.</span>
+                <span>
+                  The robot can only be dispatched when the load sensor reads <strong>{WEIGHT_LIMIT}g or more</strong>.
+                  {weightOverride !== 'AUTO' && (
+                    <strong className="text-[#d92b2b]"> Weight override is ON ({weightOverride === 'FOOD' ? 'food placed' : 'no food'}).</strong>
+                  )}
+                </span>
               </div>
               <div className="flex items-center gap-3">
-                <span className="sm:hidden f-cond uppercase tracking-wider text-xs">Load {robotWeight}g</span>
+                <span className="sm:hidden f-cond uppercase tracking-wider text-xs">
+                  {weightOverride === 'AUTO' ? `Load ${robotWeight}g` : `Override: ${weightOverride === 'FOOD' ? 'food' : 'no food'}`}
+                </span>
               </div>
             </div>
 
@@ -1668,7 +1710,8 @@ export default function AdminPanel() {
             subscribers={subscribers}
             robot={robotStatusData}
             robotWeight={robotWeight}
-            weightLimit={WEIGHT_LIMIT}
+            weightReady={weightReady}
+            weightOverride={weightOverride}
             goTab={setActiveTab}
           />
         )}
@@ -1728,6 +1771,53 @@ export default function AdminPanel() {
                 <p className={`f-slab text-2xl ${robotStatusData.roadblock ? 'text-[#d92b2b]' : 'text-[#2e7d32]'}`}>
                   {robotStatusData.roadblock ? 'BLOCKED' : 'CLEAR'}
                 </p>
+              </div>
+            </div>
+
+            {/* ---- Robot overrides ---- */}
+            <div className={`bg-white border-t-4 p-5 space-y-4 ${weightOverride === 'AUTO' ? 'border-[#3a1a0b]' : 'border-[#d92b2b]'}`}>
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <div className="flex items-center gap-2">
+                  <Scale className="w-5 h-5" />
+                  <span className="f-cond uppercase tracking-widest text-sm">Weight override</span>
+                </div>
+                <span className="text-sm">
+                  Sensor reads <strong>{robotWeight}g</strong> · system sees{' '}
+                  <strong className={weightReady ? 'text-[#2e7d32]' : 'text-[#3a1a0b]'}>
+                    {weightReady ? 'food on the robot' : 'no food on the robot'}
+                  </strong>
+                </span>
+              </div>
+
+              {weightOverride !== 'AUTO' && (
+                <div className="bg-[#d92b2b]/10 border-l-4 border-[#d92b2b] px-3 py-2 text-sm flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0 text-[#d92b2b]" />
+                  <span>
+                    <strong>OVERRIDE ON:</strong> the load sensor is being ignored ({weightOverride === 'FOOD' ? 'food placed' : 'no food placed'}).
+                    This applies to the Dispatch check, the plate-taken detection and the robot face. Press <strong>Auto</strong> to use the real sensor again.
+                  </span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                {[
+                  { id: 'FOOD', title: 'Food placed', sub: 'weight detect override' },
+                  { id: 'NONE', title: 'No food placed', sub: 'no weight override' },
+                  { id: 'AUTO', title: 'Auto', sub: 'use the weight sensor' },
+                ].map((b) => (
+                  <button
+                    key={b.id}
+                    onClick={() => handleWeightMode(b.id)}
+                    className={`px-4 py-3 text-left transition-colors border ${
+                      weightOverride === b.id
+                        ? 'bg-[#3a1a0b] text-white border-[#3a1a0b]'
+                        : 'bg-white text-[#3a1a0b] border-[#3a1a0b]/30 hover:bg-[#f2b632]/30'
+                    }`}
+                  >
+                    <span className="f-cond uppercase tracking-widest text-sm block">{b.title}</span>
+                    <span className={`text-xs ${weightOverride === b.id ? 'text-white/70' : 'text-[#3a1a0b]/60'}`}>({b.sub})</span>
+                  </button>
+                ))}
               </div>
             </div>
           </div>
