@@ -885,6 +885,9 @@ export default function AdminPanel() {
   const [alertMessage, setAlertMessage] = useState(''); // Custom Alert Modal State
   // Custom confirm dialog (replaces the browser's plain window.confirm): { kind, title, body, chip, note, confirmLabel, danger, onConfirm }
   const [confirmDialog, setConfirmDialog] = useState(null);
+  // some notices have a shortcut button that jumps to the Robot Status tab (where the override buttons are)
+  const [alertGoRobot, setAlertGoRobot] = useState(false);
+  const showRobotNotice = (msg) => { setAlertGoRobot(true); setAlertMessage(msg); };
   const [reviews, setReviews] = useState([]);
   const [subscribers, setSubscribers] = useState([]);
 
@@ -1002,7 +1005,8 @@ export default function AdminPanel() {
     // only one order can be on the robot at a time
     const blocked = robotBlockReason(order);
     if (blocked) {
-      setAlertMessage(`⚠️ ${blocked}`);
+      if (/container|robot/i.test(blocked)) showRobotNotice(`⚠️ ${blocked}`);
+      else setAlertMessage(`⚠️ ${blocked}`);
       return;
     }
 
@@ -1015,7 +1019,7 @@ export default function AdminPanel() {
     const isDispatch = action.status === 'CONFIRMED & DISPATCHED';
 
     if (isDispatch && !weightReady) {
-      setAlertMessage(
+      showRobotNotice(
         weightOverride === 'NONE'
           ? '⚠️ Cannot dispatch! The weight override is set to "No food placed". Press "Food placed" or "Auto" in the Robot Status tab first.'
           : `⚠️ Cannot dispatch! Robot weight sensor reads ${robotWeight}g. Please place the food package onto the robot container first (it must read more than ${WEIGHT_LIMIT}g).`
@@ -2503,11 +2507,23 @@ export default function AdminPanel() {
               <p className="text-sm text-[#3a1a0b]/80 leading-relaxed font-medium">
                 {alertMessage}
               </p>
+              {alertGoRobot && (
+                <button
+                  onClick={() => { setAlertMessage(''); setAlertGoRobot(false); setActiveTab('robot'); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+                  className="w-full py-2.5 bg-[#d92b2b] text-white f-cond uppercase tracking-widest text-xs hover:bg-[#b82020] transition-colors flex items-center justify-center gap-2"
+                >
+                  <Navigation className="w-4 h-4" /> Go to robot overrides
+                </button>
+              )}
               <button
-                onClick={() => setAlertMessage('')}
-                className="w-full py-2.5 bg-[#3a1a0b] text-[#f2b632] f-cond uppercase tracking-widest text-xs hover:bg-[#2a1208] transition-colors"
+                onClick={() => { setAlertMessage(''); setAlertGoRobot(false); }}
+                className={`w-full py-2.5 f-cond uppercase tracking-widest text-xs transition-colors ${
+                  alertGoRobot
+                    ? 'border-2 border-[#3a1a0b]/30 text-[#3a1a0b] hover:bg-[#3a1a0b]/10'
+                    : 'bg-[#3a1a0b] text-[#f2b632] hover:bg-[#2a1208]'
+                }`}
               >
-                OK
+                {alertGoRobot ? 'Close' : 'OK'}
               </button>
             </motion.div>
           </div>
