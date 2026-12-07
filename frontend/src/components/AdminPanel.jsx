@@ -1995,8 +1995,12 @@ export default function AdminPanel() {
 
             {/* ---- Manual robot controls ---- */}
             {(() => {
-              const rs = robotStatusData;
-              const onRobot = rs.currentOrderId ? orders.find(o => o.id === rs.currentOrderId) : null;
+              const rsRaw = robotStatusData;
+              const onRobot = rsRaw.currentOrderId ? orders.find(o => o.id === rsRaw.currentOrderId) : null;
+              // the order on the robot is already SERVED but the robot status was not moved on (e.g. a failed write): treat the robot as "returning"
+              // so that "Robot return" can free the robot and the table
+              const servedButStuck = !!onRobot && onRobot.status === 'SERVED' && (rsRaw.status === 'ARRIVED' || rsRaw.status === 'DELIVERING');
+              const rs = servedButStuck ? { ...rsRaw, status: 'RETURNING' } : rsRaw;
               const isOpen = rs.container === 'OPEN';
               const closedOnce = !!rs.containerClosedAt;
               const canReach = rs.status === 'DELIVERING' && !!rs.currentOrderId;
@@ -2031,7 +2035,7 @@ export default function AdminPanel() {
                   </div>
 
                   <div className="bg-[#3a1a0b]/5 border-l-4 border-[#3a1a0b] px-3 py-2 text-sm">
-                    <strong>{step}</strong>{onRobot ? ` · ${onRobot.tableName}` : ''}
+                    <strong>{step}</strong>{onRobot ? ` · ${onRobot.tableName}` : ''}{servedButStuck ? ' (order already served)' : ''}
                     <span className="block text-xs text-[#3a1a0b]/70">Next: {next}</span>
                   </div>
 
