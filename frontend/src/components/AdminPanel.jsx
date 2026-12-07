@@ -850,7 +850,7 @@ export default function AdminPanel() {
   const [liveNotesOnly, setLiveNotesOnly] = useState(false);
   const [liveSearch, setLiveSearch] = useState('');
   const [liveSort, setLiveSort] = useState('newest'); // 'newest' | 'oldest'
-  const WEIGHT_LIMIT = 100; // more than this = food on the robot
+  const WEIGHT_LIMIT = 100; // below this = no food placed, this or more = food placed
 
   const [tableStatus, setTableStatus] = useState({});
 
@@ -873,7 +873,7 @@ export default function AdminPanel() {
   // Weight override (set from the Robot Status tab): the kitchen can tell the system that food IS on the robot
   // or that NO food is on it, whatever the load sensor says. 'AUTO' = use the real sensor.
   const weightOverride = ['FOOD', 'NONE'].includes(robotStatusData.weightOverride) ? robotStatusData.weightOverride : 'AUTO';
-  const weightReady = weightOverride === 'FOOD' ? true : weightOverride === 'NONE' ? false : robotWeight > WEIGHT_LIMIT;
+  const weightReady = weightOverride === 'FOOD' ? true : weightOverride === 'NONE' ? false : robotWeight >= WEIGHT_LIMIT;
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingFood, setEditingFood] = useState(null);
@@ -1024,7 +1024,7 @@ export default function AdminPanel() {
       showRobotNotice(
         weightOverride === 'NONE'
           ? '⚠️ Cannot dispatch! The weight override is set to "No food placed". Press "Food placed" or "Auto" in the Robot Status tab first.'
-          : `⚠️ Cannot dispatch! Robot weight sensor reads ${robotWeight}g. Please place the food package onto the robot container first (it must read more than ${WEIGHT_LIMIT}g).`
+          : `⚠️ Cannot dispatch! Robot weight sensor reads ${robotWeight}g. Please place the food package onto the robot container first (it must read ${WEIGHT_LIMIT}g or more).`
       );
       return;
     }
@@ -1665,7 +1665,7 @@ export default function AdminPanel() {
               <div className="flex items-center gap-3 text-sm">
                 <AlertTriangle className="w-4 h-4 flex-shrink-0" />
                 <span>
-                  The robot can only be dispatched when the load sensor reads <strong>more than {WEIGHT_LIMIT}g</strong>.
+                  The robot can only be dispatched when the load sensor reads <strong>{WEIGHT_LIMIT}g or more</strong>.
                   {weightOverride !== 'AUTO' && (
                     <strong className="text-[#d92b2b]"> Weight override is ON ({weightOverride === 'FOOD' ? 'food placed' : 'no food'}).</strong>
                   )}
